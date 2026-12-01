@@ -20,6 +20,13 @@ An ultra-high-performance, zero-dependency parallel pipelined **FTP & SFTP** tra
 - **Speculative Parallel Pre-Connect**: Worker 0 secures slot #1 and probes `SIZE`/`FEAT` while workers `1..N-1` connect, authenticate, and obtain `EPSV` ports in parallel.
 - **Lock-Free ETA-Aware Work-Stealing & Fan-Out Straggler Rescue**: Cache-line-padded (`#[repr(align(64))]`) per-worker atomic leases and isolated `bytes_done` counters (zero cross-core atomic cache-line bouncing), instant `Condvar` completion wakeup, **zero-abort contiguous extension**, fine-grained speed-weighted fan-out straggler splitting (`128 KiB` margin, `512 KiB` min split, up to 6-way fan-out across idle fast workers), and hedged tail racing backed by an exact `IntervalSet` completion proof.
 - **Graceful Per-IP Cap Adaptation**: Automatically detects `421` per-IP limits without crashing chunks or falling back to a single stream.
+- **Parallel Recursive Mirroring (`mirror`) for FTP & SFTP (`src/mirror.rs`)**:
+  - Two-tier parallelism: small/medium files (`< 16 MiB`) stream concurrently across `-j` persistent warm FTP/SFTP sessions (zero extra TCP/SSH handshakes per file), while large files (`>= 16 MiB`) automatically engage the full multi-connection parallel work-stealing engine!
+  - Smart incremental sync (skips existing files with matching size unless `--overwrite`), `--max-depth`, and `--dry-run`.
+- **fzf-Style Fuzzy Matching for `get` & `mirror` (`src/fuzzy.rs`)**:
+  - Multi-token subsequence scoring (exact/prefix/word-boundary/consecutive bonuses) plus Damerau-Levenshtein typo tolerance (`deiban` -> `debian`).
+  - `get -f / --fuzzy` resolves fuzzy filenames directly (`--top K`, `--all`, `--dry-run`), and exact `get` 404s automatically print top-3 fuzzy suggestions.
+  - `mirror -f / --fuzzy` fuzzy-resolves the remote directory itself, and `-m / --match <query>` fuzzy-filters files inside the mirrored tree.
 - **Multi-Mirror Striping**: Pass multiple FTP URLs for the same file to stripe downloads across mirrors simultaneously, with faster mirrors dynamically stealing bytes from slower ones.
 
 ## Build & Test
@@ -54,6 +61,14 @@ rustftp put ./backup.tar.zst sftp://user@host/backups/backup.tar.zst -n 8
 # SFTP directory listing & stat (with OpenSSH limits negotiation)
 rustftp ls sftp://demo:password@test.rebex.net/pub/example
 rustftp stat sftp://demo:password@test.rebex.net/pub/example/KeyGenerator.png
+
+# Fuzzy get (matches filename in parent dir; also supports --top K, --all, --dry-run)
+rustftp get -f ftp://mirrors.ocf.berkeley.edu/debian-cd/current/amd64/iso-cd/deb13netinst
+rustftp get ftp://mirrors.ocf.berkeley.edu/debian-cd/current/amd64/iso-cd/ -m "mac netinst" --dry-run
+
+# Parallel recursive mirror (FTP or SFTP) with fuzzy dir resolution (-f) and fuzzy file filter (-m)
+rustftp mirror -f ftp://ftp.gnu.org/gnu/gcc/gcc95 ./gcc95 -m "tar xz" --dry-run
+rustftp mirror sftp://demo:password@test.rebex.net/pub/example ./rebex_pngs -m "png" -j 4
 
 # Head-to-head benchmark vs lftp (with bit-for-bit SHA-256 verification)
 rustftp bench ftp://ftp.gnu.org/gnu/gcc/gcc-9.5.0/gcc-9.5.0.tar.gz --connections 1,8,16 --verify

@@ -1,4 +1,4 @@
-use crate::engine::{TransferConfig, TransferStats};
+use crate::engine::{RemoteEntry, TransferConfig, TransferStats};
 use crate::scheduler::WorkScheduler;
 use crate::sys::{self, MmapSink};
 use crate::url::FtpUrl;
@@ -449,6 +449,165 @@ impl SftpSession {
         Ok(out)
     }
 
+    fn list_dir_entries(&mut self, path: &str) -> Result<Vec<RemoteEntry>, String> {
+        let dir_path = if path.is_empty() { "." } else { path };
+        let req_id = self.alloc_id();
+        let mut p = Vec::with_capacity(8 + dir_path.len());
+        put_u32(&mut p, req_id);
+        put_bytes(&mut p, dir_path.as_bytes());
+        self.send_packet(SSH_FXP_OPENDIR, &p)
+            .map_err(|e| format!("OPENDIR send failed: {e}"))?;
+
+        let rt = self
+            .recv_packet()
+            .map_err(|e| format!("OPENDIR recv failed: {e}"))?;
+        let mut c = Cursor::new(&self.recv_buf[1..]);
+        let _id = c.read_u32().map_err(|_| "bad OPENDIR reply")?;
+        let handle = match rt {
+            SSH_FXP_HANDLE => c
+                .read_bytes()
+                .map_err(|_| "bad OPENDIR handle")?
+                .to_vec(),
+            SSH_FXP_STATUS => return Err(parse_status_err(&mut c, dir_path)),
+            other => return Err(format!("unexpected OPENDIR reply {other}")),
+        };
+
+        let mut entries = Vec::new();
+        loop {
+            let rid = self.alloc_id();
+            let mut rp = Vec::with_capacity(8 + handle.len());
+            put_u32(&mut rp, rid);
+            put_bytes(&mut rp, &handle);
+            self.send_packet(SSH_FXP_READDIR, &rp)
+                .map_err(|e| format!("READDIR send failed: {e}"))?;
+
+            let rt = self
+                .recv_packet()
+                .map_err(|e| format!("READDIR recv failed: {e}"))?;
+            let mut rc = Cursor::new(&self.recv_buf[1..]);
+            let _id = rc.read_u32().map_err(|_| "bad READDIR reply")?;
+            match rt {
+                SSH_FXP_NAME => {
+                    let count = rc.read_u32().map_err(|_| "bad NAME count")?;
+                    for _ in 0..count {
+                        let short = rc.read_bytes().map_err(|_| "bad short name")?;
+                        let long = rc.read_bytes().map_err(|_| "bad long name")?;
+                        let (size_opt, perms_opt) = parse_attrs(&mut rc)?;
+                        let name = String::from_utf8_lossy(short).into_owned();
+                        if name == "." || name == ".." || name.is_empty() {
+                            continue;
+                        }
+                        let (is_dir, is_symlink) = if let Some(p) = perms_opt {
+                            let ftype = p & 0o170000;
+                            (ftype == 0o040000, ftype == 0o120000)
+                        } else {
+                            let long_s = String::from_utf8_lossy(long);
+                            (long_s.starts_with('d'), long_s.starts_with('l'))
+                        };
+                        entries.push(RemoteEntry {
+                            name,
+                            is_dir,
+                            is_symlink,
+                            size: size_opt.unwrap_or(0),
+                        });
+                    }
+                }
+                SSH_FXP_STATUS => {
+                    let code = rc.read_u32().unwrap_or(SSH_FX_EOF);
+                    if code == SSH_FX_EOF {
+                        break;
+                    }
+                    self.close_handle(&handle);
+                    return Err(format!("READDIR failed (status {code})"));
+                }
+                other => {
+                    self.close_handle(&handle);
+                    return Err(format!("unexpected READDIR reply {other}"));
+                }
+            }
+        }
+
+        self.close_handle(&handle);
+        entries.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(entries)
+    }
+
+    fn download_small_file_sync(&mut self, remote_path: &str, local_path: &Path) -> Result<u64, String> {
+        let handle = self.open(remote_path, SSH_FXF_READ)?;
+        let (size_opt, _) = self.fstat(&handle).unwrap_or((None, None));
+        let chunk_len = self.max_read_len.max(16384);
+
+        if let Some(parent) = local_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+        }
+        let mut out = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(local_path)
+            .map_err(|e| format!("failed to open {}: {e}", local_path.display()))?;
+
+        let mut offset = 0u64;
+        let mut payload = Vec::with_capacity(32 + handle.len());
+        loop {
+            if let Some(total) = size_opt {
+                if offset >= total {
+                    break;
+                }
+            }
+            let req_len = match size_opt {
+                Some(total) => (total - offset).min(chunk_len as u64) as u32,
+                None => chunk_len,
+            };
+            let rid = self.alloc_id();
+            payload.clear();
+            put_u32(&mut payload, rid);
+            put_bytes(&mut payload, &handle);
+            put_u64(&mut payload, offset);
+            put_u32(&mut payload, req_len);
+            if let Err(e) = self.send_packet(SSH_FXP_READ, &payload) {
+                self.close_handle(&handle);
+                return Err(format!("SFTP READ send failed: {e}"));
+            }
+            let rt = match self.recv_packet() {
+                Ok(t) => t,
+                Err(e) => {
+                    self.close_handle(&handle);
+                    return Err(format!("SFTP READ recv failed: {e}"));
+                }
+            };
+            let mut c = Cursor::new(&self.recv_buf[1..]);
+            let _ = c.read_u32();
+            match rt {
+                SSH_FXP_DATA => {
+                    let data = c.read_bytes().map_err(|_| "bad DATA")?;
+                    if data.is_empty() {
+                        break;
+                    }
+                    out.write_all(data)
+                        .map_err(|e| format!("disk write failed: {e}"))?;
+                    offset += data.len() as u64;
+                }
+                SSH_FXP_STATUS => {
+                    let code = c.read_u32().unwrap_or(SSH_FX_EOF);
+                    if code == SSH_FX_EOF {
+                        break;
+                    }
+                    self.close_handle(&handle);
+                    return Err(format!("SFTP READ failed (status {code})"));
+                }
+                other => {
+                    self.close_handle(&handle);
+                    return Err(format!("unexpected READ reply {other}"));
+                }
+            }
+        }
+        self.close_handle(&handle);
+        Ok(offset)
+    }
+
     fn shutdown(mut self) {
         drop(self.writer);
         drop(self.reader);
@@ -484,6 +643,45 @@ pub fn list_remote(
     let listing = sess.list_dir(&url.path)?;
     sess.shutdown();
     Ok(listing)
+}
+
+pub fn list_entries(
+    url: &FtpUrl,
+    cfg: &TransferConfig,
+    sftp_opts: &SftpOptions,
+) -> Result<Vec<RemoteEntry>, String> {
+    let mut sess = SftpSession::connect(url, sftp_opts, cfg.connect_timeout)?;
+    let entries = sess.list_dir_entries(&url.path)?;
+    sess.shutdown();
+    Ok(entries)
+}
+
+/// Persistent warm SFTP session reused across many subdirectories / small files during `mirror`!
+pub struct SftpMirrorSession {
+    sess: SftpSession,
+}
+
+impl SftpMirrorSession {
+    pub fn connect(
+        url: &FtpUrl,
+        cfg: &TransferConfig,
+        sftp_opts: &SftpOptions,
+    ) -> Result<Self, String> {
+        let sess = SftpSession::connect(url, sftp_opts, cfg.connect_timeout)?;
+        Ok(Self { sess })
+    }
+
+    pub fn list_dir(&mut self, remote_dir: &str) -> Result<Vec<RemoteEntry>, String> {
+        self.sess.list_dir_entries(remote_dir)
+    }
+
+    pub fn download_small_file(&mut self, remote_path: &str, local_path: &Path) -> Result<u64, String> {
+        self.sess.download_small_file_sync(remote_path, local_path)
+    }
+
+    pub fn close(self) {
+        self.sess.shutdown();
+    }
 }
 
 enum SftpReady {

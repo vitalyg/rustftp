@@ -45,6 +45,14 @@ impl Default for TransferConfig {
 }
 
 #[derive(Debug, Clone)]
+pub struct RemoteEntry {
+    pub name: String,
+    pub is_dir: bool,
+    pub is_symlink: bool,
+    pub size: u64,
+}
+
+#[derive(Debug, Clone)]
 pub struct TransferStats {
     pub bytes: u64,
     pub elapsed: Duration,
@@ -1140,6 +1148,197 @@ pub fn list_remote(url: &FtpUrl, cfg: &TransferConfig) -> Result<String, String>
         .map_err(|e| format!("LIST failed: {e}"))?;
     ctrl.quit_best_effort();
     Ok(listing)
+}
+
+/// Structured directory listing for FTP (`mirror` & `--fuzzy`).
+pub fn list_entries(url: &FtpUrl, cfg: &TransferConfig) -> Result<Vec<RemoteEntry>, String> {
+    let raw = list_remote(url, cfg)?;
+    Ok(parse_ftp_list(&raw))
+}
+
+/// Persistent warm FTP session for fast multi-file crawling and small-file mirroring
+/// (avoids reconnecting TCP/login per file or per subdirectory!).
+pub struct FtpMirrorSession {
+    ctrl: FtpControl,
+    addr: SocketAddr,
+    user: String,
+    pass: String,
+    cfg: TransferConfig,
+}
+
+impl FtpMirrorSession {
+    pub fn connect(url: &FtpUrl, addr: SocketAddr, cfg: &TransferConfig) -> Result<Self, String> {
+        let mut ctrl = FtpControl::connect(
+            addr,
+            cfg.connect_timeout,
+            cfg.io_timeout,
+            true,
+            cfg.pipeline,
+        )
+        .map_err(|e| format!("connect failed: {e}"))?;
+        if let Err(e) = ctrl.login_binary(&url.user, &url.pass) {
+            if cfg.pipeline && !matches!(e, FtpError::ConnectionLimit(_)) {
+                ctrl = FtpControl::connect(addr, cfg.connect_timeout, cfg.io_timeout, true, false)
+                    .map_err(|e2| format!("reconnect failed: {e2}"))?;
+                ctrl.login_binary(&url.user, &url.pass)
+                    .map_err(|e2| format!("login failed: {e2}"))?;
+            } else {
+                return Err(format!("login failed: {e}"));
+            }
+        }
+        Ok(Self {
+            ctrl,
+            addr,
+            user: url.user.clone(),
+            pass: url.pass.clone(),
+            cfg: cfg.clone(),
+        })
+    }
+
+    fn reconnect(&mut self) -> Result<(), String> {
+        let mut ctrl = FtpControl::connect(
+            self.addr,
+            self.cfg.connect_timeout,
+            self.cfg.io_timeout,
+            true,
+            self.cfg.pipeline,
+        )
+        .map_err(|e| format!("reconnect failed: {e}"))?;
+        ctrl.login_binary(&self.user, &self.pass)
+            .map_err(|e| format!("re-login failed: {e}"))?;
+        self.ctrl = ctrl;
+        Ok(())
+    }
+
+    pub fn list_dir(&mut self, remote_dir: &str) -> Result<Vec<RemoteEntry>, String> {
+        match self.ctrl.list(remote_dir, self.cfg.io_timeout) {
+            Ok(raw) => Ok(parse_ftp_list(&raw)),
+            Err(_) => {
+                self.reconnect()?;
+                let raw = self
+                    .ctrl
+                    .list(remote_dir, self.cfg.io_timeout)
+                    .map_err(|e| format!("LIST {remote_dir} failed: {e}"))?;
+                Ok(parse_ftp_list(&raw))
+            }
+        }
+    }
+
+    pub fn download_small_file(&mut self, remote_path: &str, local_path: &Path) -> Result<u64, String> {
+        match single_stream_download(&mut self.ctrl, remote_path, local_path, false, &self.cfg) {
+            Ok(n) => Ok(n),
+            Err(_) => {
+                self.reconnect()?;
+                single_stream_download(&mut self.ctrl, remote_path, local_path, false, &self.cfg)
+                    .map_err(|e| format!("RETR {remote_path} failed: {e}"))
+            }
+        }
+    }
+
+    pub fn close(mut self) {
+        self.ctrl.quit_best_effort();
+    }
+}
+
+/// Parse UNIX-style and DOS/IIS-style FTP `LIST` output into structured `RemoteEntry` records.
+pub fn parse_ftp_list(raw: &str) -> Vec<RemoteEntry> {
+    let mut entries = Vec::new();
+    for line in raw.lines() {
+        let line = line.trim_end_matches('\r');
+        if line.is_empty() || line.starts_with("total ") {
+            continue;
+        }
+        let first = line.as_bytes()[0];
+        if matches!(first, b'-' | b'd' | b'l' | b'b' | b'c' | b'p' | b's') && line.len() > 20 {
+            // Standard UNIX `ls -l`: perms links owner group size month day time_or_year name...
+            let mut it = line.split_whitespace();
+            let Some(perms) = it.next() else { continue };
+            let _links = it.next();
+            let _owner = it.next();
+            let _group = it.next();
+            let Some(size_s) = it.next() else { continue };
+            let Some(_mon) = it.next() else { continue };
+            let Some(_day) = it.next() else { continue };
+            let Some(time_or_yr) = it.next() else { continue };
+
+            // Locate filename cleanly preserving spaces inside filenames!
+            // Find the position right after the 8th whitespace-delimited field.
+            let name_raw = match extract_field_tail(line, 8) {
+                Some(s) => s,
+                None => continue,
+            };
+            let _ = time_or_yr;
+            let is_dir = perms.starts_with('d');
+            let is_symlink = perms.starts_with('l');
+            let name = if is_symlink {
+                name_raw
+                    .split(" -> ")
+                    .next()
+                    .unwrap_or(name_raw)
+                    .to_string()
+            } else {
+                name_raw.to_string()
+            };
+            if name == "." || name == ".." || name.is_empty() {
+                continue;
+            }
+            let size = size_s.parse::<u64>().unwrap_or(0);
+            entries.push(RemoteEntry {
+                name,
+                is_dir,
+                is_symlink,
+                size,
+            });
+        } else if first.is_ascii_digit() {
+            // DOS / Windows IIS format: `05-02-26  02:15PM       <DIR>          pub`
+            let parts: Vec<&str> = line.split_whitespace().collect();
+            if parts.len() >= 4 {
+                let is_dir = parts[2].eq_ignore_ascii_case("<DIR>");
+                let size = if is_dir {
+                    0
+                } else {
+                    parts[2].parse::<u64>().unwrap_or(0)
+                };
+                if let Some(name) = extract_field_tail(line, 3) {
+                    if name != "." && name != ".." && !name.is_empty() {
+                        entries.push(RemoteEntry {
+                            name: name.to_string(),
+                            is_dir,
+                            is_symlink: false,
+                            size,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    entries
+}
+
+fn extract_field_tail(line: &str, skip_fields: usize) -> Option<&str> {
+    let bytes = line.as_bytes();
+    let mut i = 0usize;
+    let mut fields = 0usize;
+    while i < bytes.len() && fields < skip_fields {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            return None;
+        }
+        while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        fields += 1;
+    }
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    if i < bytes.len() {
+        Some(&line[i..])
+    } else {
+        None
+    }
 }
 
 pub fn stat_remote(url: &FtpUrl, cfg: &TransferConfig) -> Result<(SocketAddr, ServerCaps), String> {

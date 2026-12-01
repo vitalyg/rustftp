@@ -1,4 +1,6 @@
 mod engine;
+mod fuzzy;
+mod mirror;
 mod protocol;
 mod scheduler;
 mod server;
@@ -7,6 +9,7 @@ mod sys;
 mod url;
 
 use crate::engine::{TransferConfig, TransferStats};
+use crate::mirror::MirrorConfig;
 use crate::server::{BenchFtpServer, WanSimConfig};
 use crate::sftp::SftpOptions;
 use crate::url::FtpUrl;
@@ -23,16 +26,25 @@ fn print_usage() {
 
 USAGE:
   rustftp get <ftp|sftp-url> [extra-mirror-urls...] [OPTIONS]
+  rustftp mirror <ftp|sftp-url> [local-dir] [OPTIONS]
   rustftp put <local-file> <ftp|sftp-url> [OPTIONS]
   rustftp ls <ftp|sftp-url> [SFTP OPTIONS]
   rustftp stat <ftp|sftp-url> [SFTP OPTIONS]
   rustftp serve [root-dir] [--port <port>] [--mem-file <name:size_mb>]...
   rustftp bench <ftp|sftp-url> [--connections <list>] [--runs <n>] [--null-sink] [--verify]
 
-OPTIONS (get / put):
-  -o, --output <path>       Output file path (use /dev/null for pure network test)
+OPTIONS (get / mirror / put):
+  -o, --output <path>       Output file or directory path (use /dev/null for pure network test)
   -n, --connections <N>     Parallel connections (default: 16; works for FTP get & SFTP get/put)
   --auto                    Auto-select optimal concurrency from measured RTT & mirrors
+  -f, --fuzzy               Fuzzy-match the target filename (get) or directory name (mirror)
+  -m, --match <query>       Fuzzy-match files inside remote directory (get & mirror)
+  --top <K>                 Download top K fuzzy matches (get with -f / -m; default: 1)
+  --all                     Download all fuzzy matches (get with -f / -m)
+  -j, --parallel-files <J>  Concurrent small-file sessions during mirror (default: 6)
+  --max-depth <D>           Max directory recursion depth during mirror (0 = top dir only)
+  --overwrite               Re-download existing files even when size matches (mirror)
+  --dry-run                 Preview matched files without downloading (get -f/-m & mirror)
   --buf-kb <KB>             Per-worker aligned buffer size in KiB (default: 4096)
   --sock-buf-kb <KB>        TCP SO_RCVBUF/SO_SNDBUF in KiB (default: 0 = OS auto on WAN, 4096/N on loopback)
   --min-chunk-kb <KB>       Minimum split size for work-stealing in KiB (default: 2048)
@@ -62,6 +74,7 @@ fn main() {
 
     let res = match args[0].as_str() {
         "get" => cmd_get(&args[1..]),
+        "mirror" => cmd_mirror(&args[1..]),
         "put" => cmd_put(&args[1..]),
         "ls" => cmd_ls(&args[1..]),
         "stat" => cmd_stat(&args[1..]),
@@ -85,6 +98,11 @@ fn cmd_get(args: &[String]) -> Result<(), String> {
     let mut raw_urls: Vec<String> = Vec::new();
     let mut output: Option<PathBuf> = None;
     let mut json_out = false;
+    let mut fuzzy_mode = false;
+    let mut match_query: Option<String> = None;
+    let mut top_k: usize = 1;
+    let mut fetch_all = false;
+    let mut dry_run = false;
 
     let mut i = 0;
     while i < args.len() {
@@ -103,6 +121,22 @@ fn cmd_get(args: &[String]) -> Result<(), String> {
                 cfg.auto_connections = false;
             }
             "--auto" => cfg.auto_connections = true,
+            "-f" | "--fuzzy" => fuzzy_mode = true,
+            "-m" | "--match" => {
+                i += 1;
+                match_query = Some(args.get(i).ok_or("missing -m/--match value")?.clone());
+                fuzzy_mode = true;
+            }
+            "--top" => {
+                i += 1;
+                top_k = args
+                    .get(i)
+                    .ok_or("missing --top value")?
+                    .parse()
+                    .map_err(|_| "invalid --top value")?;
+            }
+            "--all" => fetch_all = true,
+            "--dry-run" => dry_run = true,
             "--buf-kb" => {
                 i += 1;
                 let kb: usize = args
@@ -194,20 +228,259 @@ fn cmd_get(args: &[String]) -> Result<(), String> {
         .iter()
         .map(|s| FtpUrl::parse(s))
         .collect::<Result<_, _>>()?;
-    let out_path = output.unwrap_or_else(|| engine::default_output_path(&urls[0]));
 
-    let stats = if urls[0].is_sftp() {
-        if urls.iter().any(|u| !u.is_sftp()) {
-            return Err("cannot mix ftp:// and sftp:// mirrors in a single transfer".to_string());
+    if urls[0].is_sftp() && urls.iter().any(|u| !u.is_sftp()) {
+        return Err("cannot mix ftp:// and sftp:// mirrors in a single transfer".to_string());
+    }
+
+    // Fuzzy get mode: resolve remote filename(s) in parent directory via fuzzy matching!
+    if fuzzy_mode {
+        let (query, mut cands) = mirror::resolve_fuzzy_candidates(
+            &urls[0],
+            match_query.as_deref(),
+            false,
+            &cfg,
+            &sftp_opts,
+        )?;
+        if cands.is_empty() {
+            return Err(format!("no remote files fuzzy-matched '{query}'"));
         }
-        sftp::download(&urls, &out_path, &cfg, &sftp_opts)?
+        let limit = if fetch_all { cands.len() } else { top_k.max(1) };
+        cands.truncate(limit);
+
+        if dry_run {
+            println!("Fuzzy matches for '{query}':");
+            for (idx, c) in cands.iter().enumerate() {
+                println!(
+                    "  #{:<2} [score {:5}] {:9.2} MB  {}",
+                    idx + 1,
+                    c.score,
+                    c.entry.size as f64 / 1e6,
+                    c.url
+                );
+            }
+            return Ok(());
+        }
+
+        let multi = cands.len() > 1;
+        for c in cands {
+            if !cfg.quiet && !json_out {
+                eprintln!(
+                    "Fuzzy matched '{query}' -> {} ({:.2} MB, score {})",
+                    c.entry.name,
+                    c.entry.size as f64 / 1e6,
+                    c.score
+                );
+            }
+            let out_path = if multi {
+                let base_dir = output.clone().unwrap_or_else(|| PathBuf::from("."));
+                let _ = std::fs::create_dir_all(&base_dir);
+                base_dir.join(&c.entry.name)
+            } else {
+                output
+                    .clone()
+                    .unwrap_or_else(|| engine::default_output_path(&c.url))
+            };
+            let stats = if c.url.is_sftp() {
+                sftp::download(&[c.url], &out_path, &cfg, &sftp_opts)?
+            } else {
+                engine::download(&[c.url], &out_path, &cfg)?
+            };
+            if json_out {
+                print_stats_json(&stats);
+            } else {
+                print_stats_human("Downloaded", &stats, &out_path);
+            }
+        }
+        return Ok(());
+    }
+
+    let out_path = output.unwrap_or_else(|| engine::default_output_path(&urls[0]));
+    let res = if urls[0].is_sftp() {
+        sftp::download(&urls, &out_path, &cfg, &sftp_opts)
     } else {
-        engine::download(&urls, &out_path, &cfg)?
+        engine::download(&urls, &out_path, &cfg)
     };
-    if json_out {
-        print_stats_json(&stats);
-    } else {
-        print_stats_human("Downloaded", &stats, &out_path);
+
+    match res {
+        Ok(stats) => {
+            if json_out {
+                print_stats_json(&stats);
+            } else {
+                print_stats_human("Downloaded", &stats, &out_path);
+            }
+            Ok(())
+        }
+        Err(e) => {
+            // Helpful fuzzy suggestions when an exact path returns NotFound
+            let lower = e.to_ascii_lowercase();
+            if lower.contains("not found") || lower.contains("no such file") || lower.contains("550") {
+                let suggestions = mirror::suggest_similar(&urls[0], &cfg, &sftp_opts);
+                if !suggestions.is_empty() {
+                    eprintln!("Did you mean (pass -f / --fuzzy to auto-select):");
+                    for s in suggestions {
+                        eprintln!(
+                            "  - {} ({:.2} MB, score {})",
+                            s.url,
+                            s.entry.size as f64 / 1e6,
+                            s.score
+                        );
+                    }
+                }
+            }
+            Err(e)
+        }
+    }
+}
+
+fn cmd_mirror(args: &[String]) -> Result<(), String> {
+    let mut cfg = TransferConfig::default();
+    let mut sftp_opts = SftpOptions::default();
+    let mut mcfg = MirrorConfig::default();
+    let mut pos: Vec<String> = Vec::new();
+    let mut output: Option<PathBuf> = None;
+    let mut fuzzy_dir = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-o" | "--output" => {
+                i += 1;
+                output = Some(PathBuf::from(args.get(i).ok_or("missing -o value")?));
+            }
+            "-n" | "--connections" => {
+                i += 1;
+                cfg.connections = args
+                    .get(i)
+                    .ok_or("missing -n value")?
+                    .parse()
+                    .map_err(|_| "invalid -n value")?;
+                cfg.auto_connections = false;
+            }
+            "--auto" => cfg.auto_connections = true,
+            "-j" | "--parallel-files" => {
+                i += 1;
+                mcfg.parallel_files = args
+                    .get(i)
+                    .ok_or("missing -j value")?
+                    .parse()
+                    .map_err(|_| "invalid -j value")?;
+            }
+            "--max-depth" => {
+                i += 1;
+                mcfg.max_depth = Some(
+                    args.get(i)
+                        .ok_or("missing --max-depth value")?
+                        .parse()
+                        .map_err(|_| "invalid --max-depth")?,
+                );
+            }
+            "-f" | "--fuzzy" => fuzzy_dir = true,
+            "-m" | "--match" => {
+                i += 1;
+                mcfg.fuzzy_filter = Some(args.get(i).ok_or("missing -m/--match value")?.clone());
+            }
+            "--overwrite" => mcfg.overwrite = true,
+            "--dry-run" => mcfg.dry_run = true,
+            "--timeout" => {
+                i += 1;
+                let s: u64 = args
+                    .get(i)
+                    .ok_or("missing --timeout value")?
+                    .parse()
+                    .map_err(|_| "invalid --timeout")?;
+                cfg.io_timeout = Duration::from_secs(s);
+            }
+            "-i" | "--identity" => {
+                i += 1;
+                sftp_opts.identity = Some(args.get(i).ok_or("missing -i value")?.clone());
+            }
+            "--ssh-opt" => {
+                i += 1;
+                sftp_opts
+                    .ssh_opts
+                    .push(args.get(i).ok_or("missing --ssh-opt value")?.clone());
+            }
+            "--sftp-chunk-kb" => {
+                i += 1;
+                let kb: u32 = args
+                    .get(i)
+                    .ok_or("missing --sftp-chunk-kb")?
+                    .parse()
+                    .map_err(|_| "invalid --sftp-chunk-kb")?;
+                sftp_opts.chunk_bytes = Some(kb * 1024);
+            }
+            "--sftp-inflight" => {
+                i += 1;
+                sftp_opts.max_inflight = args
+                    .get(i)
+                    .ok_or("missing --sftp-inflight")?
+                    .parse()
+                    .map_err(|_| "invalid --sftp-inflight")?;
+            }
+            "--sftp-server" => {
+                i += 1;
+                sftp_opts.direct_subsystem =
+                    Some(args.get(i).ok_or("missing --sftp-server")?.clone());
+            }
+            "--no-pipeline" => cfg.pipeline = false,
+            "--direct-io" => cfg.direct_io = true,
+            "-q" | "--quiet" => {
+                cfg.quiet = true;
+                mcfg.quiet = true;
+            }
+            flag if flag.starts_with('-') => {
+                return Err(format!("unknown mirror option: {flag}"));
+            }
+            v => pos.push(v.to_string()),
+        }
+        i += 1;
+    }
+
+    if pos.is_empty() {
+        return Err("usage: rustftp mirror <ftp|sftp-url> [local-dir] [OPTIONS]".to_string());
+    }
+    let mut url = FtpUrl::parse(&pos[0])?;
+
+    // If -f / --fuzzy is passed, fuzzy-match the remote directory leaf before mirroring!
+    if fuzzy_dir {
+        let (query, cands) = mirror::resolve_fuzzy_candidates(&url, None, true, &cfg, &sftp_opts)?;
+        let best = cands
+            .into_iter()
+            .next()
+            .ok_or_else(|| format!("no remote directory fuzzy-matched '{query}'"))?;
+        if !mcfg.quiet {
+            eprintln!(
+                "Fuzzy matched dir '{query}' -> {} (score {})",
+                best.url, best.score
+            );
+        }
+        url = best.url;
+    }
+
+    let local_dir = output
+        .or_else(|| pos.get(1).map(PathBuf::from))
+        .unwrap_or_else(|| PathBuf::from(url.filename()));
+
+    let stats = mirror::mirror_directory(&url, &local_dir, &cfg, &sftp_opts, &mcfg)?;
+    if !mcfg.dry_run {
+        println!(
+            "Mirrored {} downloaded, {} skipped, {} failed (of {} matched) -> {} in {:.3}s",
+            stats.files_downloaded,
+            stats.files_skipped,
+            stats.files_failed,
+            stats.files_matched,
+            local_dir.display(),
+            stats.elapsed.as_secs_f64()
+        );
+        println!(
+            "Total: {:.2} MB ({:.2} MB/s)",
+            stats.bytes_downloaded as f64 / 1e6,
+            stats.throughput_mbps
+        );
+    }
+    if stats.files_failed > 0 {
+        return Err(format!("{} files failed during mirror", stats.files_failed));
     }
     Ok(())
 }
