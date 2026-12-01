@@ -1,5 +1,6 @@
 mod engine;
 mod fuzzy;
+mod keychain;
 mod mirror;
 mod protocol;
 mod scheduler;
@@ -28,8 +29,9 @@ USAGE:
   rustftp get <ftp|sftp-url> [extra-mirror-urls...] [OPTIONS]
   rustftp mirror <ftp|sftp-url> [local-dir] [OPTIONS]
   rustftp put <local-file> <ftp|sftp-url> [OPTIONS]
-  rustftp ls <ftp|sftp-url> [SFTP OPTIONS]
-  rustftp stat <ftp|sftp-url> [SFTP OPTIONS]
+  rustftp ls <ftp|sftp-url> [OPTIONS]
+  rustftp stat <ftp|sftp-url> [OPTIONS]
+  rustftp auth <set|get|delete> <ftp|sftp://[user@]host[:port]> [--password-stdin] [--reveal]
   rustftp serve [root-dir] [--port <port>] [--mem-file <name:size_mb>]...
   rustftp bench <ftp|sftp-url> [--connections <list>] [--runs <n>] [--null-sink] [--verify]
 
@@ -55,12 +57,15 @@ OPTIONS (get / mirror / put):
   -q, --quiet               Suppress live progress output
   --json                    Print machine-readable JSON stats
 
-SFTP OPTIONS:
+SFTP & MACOS KEYCHAIN OPTIONS:
   -i, --identity <path>     SSH private key path (passed to ssh -i)
   --ssh-opt <Key=Value>     Extra ssh -o option (repeatable)
   --sftp-chunk-kb <KB>      Override SFTP read/write packet size in KiB (auto via limits@openssh.com)
   --sftp-inflight <N>       Max pipelined SFTP requests in flight per connection (default: 64)
   --sftp-server <path>      Direct local sftp-server binary (bypasses ssh for local testing)
+  --keychain                Force macOS Keychain credential lookup even without user@ in URL
+  --no-keychain             Disable automatic macOS Keychain password & SSH key lookup
+  --save-keychain           Save URL credentials to macOS Keychain after successful transfer
 "#
     );
 }
@@ -78,6 +83,7 @@ fn main() {
         "put" => cmd_put(&args[1..]),
         "ls" => cmd_ls(&args[1..]),
         "stat" => cmd_stat(&args[1..]),
+        "auth" => cmd_auth(&args[1..]),
         "serve" => cmd_serve(&args[1..]),
         "bench" => cmd_bench(&args[1..]),
         "bench-local" => cmd_bench_local(&args[1..]),
@@ -103,6 +109,9 @@ fn cmd_get(args: &[String]) -> Result<(), String> {
     let mut top_k: usize = 1;
     let mut fetch_all = false;
     let mut dry_run = false;
+    let mut keychain_enabled = true;
+    let mut force_keychain = false;
+    let mut save_keychain = false;
 
     let mut i = 0;
     while i < args.len() {
@@ -205,6 +214,17 @@ fn cmd_get(args: &[String]) -> Result<(), String> {
                 sftp_opts.direct_subsystem =
                     Some(args.get(i).ok_or("missing --sftp-server")?.clone());
             }
+            "--keychain" => {
+                keychain_enabled = true;
+                force_keychain = true;
+                sftp_opts.use_keychain = true;
+            }
+            "--no-keychain" => {
+                keychain_enabled = false;
+                force_keychain = false;
+                sftp_opts.use_keychain = false;
+            }
+            "--save-keychain" => save_keychain = true,
             "--no-pipeline" => cfg.pipeline = false,
             "--direct-io" => cfg.direct_io = true,
             "--verify" => cfg.verify_sha256 = true,
@@ -224,10 +244,14 @@ fn cmd_get(args: &[String]) -> Result<(), String> {
     if raw_urls.is_empty() {
         return Err("missing <ftp|sftp-url>".to_string());
     }
-    let urls: Vec<FtpUrl> = raw_urls
+    let mut urls: Vec<FtpUrl> = raw_urls
         .iter()
         .map(|s| FtpUrl::parse(s))
         .collect::<Result<_, _>>()?;
+
+    for u in &mut urls {
+        keychain::resolve_url_credentials(u, keychain_enabled, force_keychain);
+    }
 
     if urls[0].is_sftp() && urls.iter().any(|u| !u.is_sftp()) {
         return Err("cannot mix ftp:// and sftp:// mirrors in a single transfer".to_string());
@@ -304,6 +328,9 @@ fn cmd_get(args: &[String]) -> Result<(), String> {
 
     match res {
         Ok(stats) => {
+            if save_keychain && urls[0].has_explicit_pass {
+                let _ = keychain::store_password(&urls[0], &urls[0].user, &urls[0].pass);
+            }
             if json_out {
                 print_stats_json(&stats);
             } else {
@@ -340,6 +367,9 @@ fn cmd_mirror(args: &[String]) -> Result<(), String> {
     let mut pos: Vec<String> = Vec::new();
     let mut output: Option<PathBuf> = None;
     let mut fuzzy_dir = false;
+    let mut keychain_enabled = true;
+    let mut force_keychain = false;
+    let mut save_keychain = false;
 
     let mut i = 0;
     while i < args.len() {
@@ -423,6 +453,17 @@ fn cmd_mirror(args: &[String]) -> Result<(), String> {
                 sftp_opts.direct_subsystem =
                     Some(args.get(i).ok_or("missing --sftp-server")?.clone());
             }
+            "--keychain" => {
+                keychain_enabled = true;
+                force_keychain = true;
+                sftp_opts.use_keychain = true;
+            }
+            "--no-keychain" => {
+                keychain_enabled = false;
+                force_keychain = false;
+                sftp_opts.use_keychain = false;
+            }
+            "--save-keychain" => save_keychain = true,
             "--no-pipeline" => cfg.pipeline = false,
             "--direct-io" => cfg.direct_io = true,
             "-q" | "--quiet" => {
@@ -441,6 +482,7 @@ fn cmd_mirror(args: &[String]) -> Result<(), String> {
         return Err("usage: rustftp mirror <ftp|sftp-url> [local-dir] [OPTIONS]".to_string());
     }
     let mut url = FtpUrl::parse(&pos[0])?;
+    keychain::resolve_url_credentials(&mut url, keychain_enabled, force_keychain);
 
     // If -f / --fuzzy is passed, fuzzy-match the remote directory leaf before mirroring!
     if fuzzy_dir {
@@ -463,6 +505,9 @@ fn cmd_mirror(args: &[String]) -> Result<(), String> {
         .unwrap_or_else(|| PathBuf::from(url.filename()));
 
     let stats = mirror::mirror_directory(&url, &local_dir, &cfg, &sftp_opts, &mcfg)?;
+    if save_keychain && url.has_explicit_pass {
+        let _ = keychain::store_password(&url, &url.user, &url.pass);
+    }
     if !mcfg.dry_run {
         println!(
             "Mirrored {} downloaded, {} skipped, {} failed (of {} matched) -> {} in {:.3}s",
@@ -490,6 +535,9 @@ fn cmd_put(args: &[String]) -> Result<(), String> {
     cfg.connections = 4; // SFTP parallel upload default (FTP upload uses single STOR)
     let mut sftp_opts = SftpOptions::default();
     let mut pos: Vec<String> = Vec::new();
+    let mut keychain_enabled = true;
+    let mut force_keychain = false;
+    let mut save_keychain = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -551,6 +599,17 @@ fn cmd_put(args: &[String]) -> Result<(), String> {
                 sftp_opts.direct_subsystem =
                     Some(args.get(i).ok_or("missing --sftp-server")?.clone());
             }
+            "--keychain" => {
+                keychain_enabled = true;
+                force_keychain = true;
+                sftp_opts.use_keychain = true;
+            }
+            "--no-keychain" => {
+                keychain_enabled = false;
+                force_keychain = false;
+                sftp_opts.use_keychain = false;
+            }
+            "--save-keychain" => save_keychain = true,
             "-q" | "--quiet" => cfg.quiet = true,
             x => pos.push(x.to_string()),
         }
@@ -560,12 +619,16 @@ fn cmd_put(args: &[String]) -> Result<(), String> {
         return Err("usage: rustftp put <local-file> <ftp|sftp-url>".to_string());
     }
     let local = PathBuf::from(&pos[0]);
-    let url = FtpUrl::parse(&pos[1])?;
+    let mut url = FtpUrl::parse(&pos[1])?;
+    keychain::resolve_url_credentials(&mut url, keychain_enabled, force_keychain);
     let stats = if url.is_sftp() {
         sftp::upload(&local, &url, &cfg, &sftp_opts)?
     } else {
         engine::upload(&local, &url, &cfg)?
     };
+    if save_keychain && url.has_explicit_pass {
+        let _ = keychain::store_password(&url, &url.user, &url.pass);
+    }
     print_stats_human("Uploaded", &stats, &local);
     Ok(())
 }
@@ -573,6 +636,8 @@ fn cmd_put(args: &[String]) -> Result<(), String> {
 fn parse_sftp_meta_args(args: &[String]) -> Result<(FtpUrl, SftpOptions), String> {
     let mut sftp_opts = SftpOptions::default();
     let mut raw: Option<String> = None;
+    let mut keychain_enabled = true;
+    let mut force_keychain = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -591,13 +656,105 @@ fn parse_sftp_meta_args(args: &[String]) -> Result<(FtpUrl, SftpOptions), String
                 sftp_opts.direct_subsystem =
                     Some(args.get(i).ok_or("missing --sftp-server")?.clone());
             }
+            "--keychain" => {
+                keychain_enabled = true;
+                force_keychain = true;
+                sftp_opts.use_keychain = true;
+            }
+            "--no-keychain" => {
+                keychain_enabled = false;
+                force_keychain = false;
+                sftp_opts.use_keychain = false;
+            }
             other if !other.starts_with('-') => raw = Some(other.to_string()),
             flag => return Err(format!("unknown option: {flag}")),
         }
         i += 1;
     }
     let url_str = raw.ok_or("missing <ftp|sftp-url>")?;
-    Ok((FtpUrl::parse(&url_str)?, sftp_opts))
+    let mut url = FtpUrl::parse(&url_str)?;
+    keychain::resolve_url_credentials(&mut url, keychain_enabled, force_keychain);
+    Ok((url, sftp_opts))
+}
+
+fn cmd_auth(args: &[String]) -> Result<(), String> {
+    if args.len() < 2 {
+        return Err(
+            "usage: rustftp auth <set|get|delete> <ftp|sftp://[user@]host[:port]> [--password-stdin] [--reveal]"
+                .to_string(),
+        );
+    }
+    let action = args[0].as_str();
+    let mut url_str: Option<String> = None;
+    let mut from_stdin = false;
+    let mut reveal = false;
+    for a in &args[1..] {
+        match a.as_str() {
+            "--password-stdin" => from_stdin = true,
+            "--reveal" => reveal = true,
+            flag if flag.starts_with('-') => return Err(format!("unknown auth option: {flag}")),
+            v => url_str = Some(v.to_string()),
+        }
+    }
+    let raw_url = url_str.ok_or("missing <ftp|sftp-url>")?;
+    let url = FtpUrl::parse(&raw_url)?;
+
+    match action {
+        "set" | "add" | "save" => {
+            if !url.has_explicit_user || url.user.is_empty() {
+                return Err(
+                    "specify username in URL, e.g. rustftp auth set sftp://user@host".to_string(),
+                );
+            }
+            let password = if url.has_explicit_pass {
+                url.pass.clone()
+            } else {
+                keychain::read_password_prompt(
+                    &format!("Password for {}@{}:{}: ", url.user, url.host, url.port),
+                    from_stdin,
+                )?
+            };
+            keychain::store_password(&url, &url.user, &password)?;
+            println!(
+                "Saved macOS Keychain credential for {}@{}:{} ({})",
+                url.user,
+                url.host,
+                url.port,
+                if url.is_sftp() { "sftp" } else { "ftp" }
+            );
+            Ok(())
+        }
+        "get" | "show" | "check" => match keychain::find_credential(&url)? {
+            Some(cred) => {
+                println!(
+                    "Found macOS Keychain credential: {}@{}:{} ({})",
+                    cred.account,
+                    url.host,
+                    url.port,
+                    if url.is_sftp() { "sftp" } else { "ftp" }
+                );
+                if reveal {
+                    println!("Password: {}", cred.password);
+                }
+                Ok(())
+            }
+            None => Err(format!(
+                "no macOS Keychain credential found for {}:{}",
+                url.host, url.port
+            )),
+        },
+        "delete" | "rm" | "remove" => {
+            keychain::delete_password(&url)?;
+            println!(
+                "Deleted macOS Keychain credential for {}:{} ({})",
+                url.host,
+                url.port,
+                if url.is_sftp() { "sftp" } else { "ftp" }
+            );
+            Ok(())
+        }
+        other => Err(format!("unknown auth action '{other}' (expected set, get, or delete)")),
+    }
 }
 
 fn cmd_ls(args: &[String]) -> Result<(), String> {

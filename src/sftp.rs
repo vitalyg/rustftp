@@ -60,6 +60,7 @@ pub struct SftpOptions {
     pub ssh_opts: Vec<String>,
     pub chunk_bytes: Option<u32>,
     pub max_inflight: usize,
+    pub use_keychain: bool,
     /// Optional direct local subsystem binary (e.g. `/usr/libexec/sftp-server`) bypassing ssh.
     pub direct_subsystem: Option<String>,
 }
@@ -71,6 +72,7 @@ impl Default for SftpOptions {
             ssh_opts: Vec::new(),
             chunk_bytes: None,
             max_inflight: 64,
+            use_keychain: true,
             direct_subsystem: None,
         }
     }
@@ -171,6 +173,10 @@ impl SftpSession {
                 askpass = Some(guard);
             } else {
                 c.args(["-o", "BatchMode=yes"]);
+            }
+            #[cfg(target_os = "macos")]
+            if sftp_opts.use_keychain {
+                c.args(["-o", "UseKeychain=yes", "-o", "AddKeysToAgent=yes"]);
             }
             if url.port != 22 {
                 c.args(["-p", &url.port.to_string()]);

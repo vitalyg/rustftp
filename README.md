@@ -27,6 +27,9 @@ An ultra-high-performance, zero-dependency parallel pipelined **FTP & SFTP** tra
   - Multi-token subsequence scoring (exact/prefix/word-boundary/consecutive bonuses) plus Damerau-Levenshtein typo tolerance (`deiban` -> `debian`).
   - `get -f / --fuzzy` resolves fuzzy filenames directly (`--top K`, `--all`, `--dry-run`), and exact `get` 404s automatically print top-3 fuzzy suggestions.
   - `mirror -f / --fuzzy` fuzzy-resolves the remote directory itself, and `-m / --match <query>` fuzzy-filters files inside the mirrored tree.
+- **macOS Keychain Integration (`src/keychain.rs`)**:
+  - Stores and auto-retrieves FTP (`ftp `) and SFTP (`ssh `) Internet Password items in the native macOS Keychain via stdin-piped `/usr/bin/security -i` + hex encoding (`-X`), so passwords never appear in `ps` argv or shell history.
+  - Manages credentials with `rustftp auth set|get|delete`, automatically resolves passwords whenever `user@host` is used (or with `--keychain` to auto-discover the account too), supports `--save-keychain` and `--no-keychain`, and passes `-o UseKeychain=yes -o AddKeysToAgent=yes` to OpenSSH on macOS so SSH key passphrases in Keychain unlock seamlessly.
 - **Multi-Mirror Striping**: Pass multiple FTP URLs for the same file to stripe downloads across mirrors simultaneously, with faster mirrors dynamically stealing bytes from slower ones.
 
 ## Build & Test
@@ -69,6 +72,13 @@ rustftp get ftp://mirrors.ocf.berkeley.edu/debian-cd/current/amd64/iso-cd/ -m "m
 # Parallel recursive mirror (FTP or SFTP) with fuzzy dir resolution (-f) and fuzzy file filter (-m)
 rustftp mirror -f ftp://ftp.gnu.org/gnu/gcc/gcc95 ./gcc95 -m "tar xz" --dry-run
 rustftp mirror sftp://demo:password@test.rebex.net/pub/example ./rebex_pngs -m "png" -j 4
+
+# macOS Keychain credential management (no plaintext passwords in shell history!)
+rustftp auth set sftp://user@host           # prompts securely with echo disabled
+rustftp auth get sftp://user@host           # verify stored credential
+rustftp get sftp://user@host/large.iso      # auto-fetches password from macOS Keychain
+rustftp get --keychain sftp://host/file.iso # auto-discovers both account & password
+rustftp auth delete sftp://user@host        # remove stored credential
 
 # Head-to-head benchmark vs lftp (with bit-for-bit SHA-256 verification)
 rustftp bench ftp://ftp.gnu.org/gnu/gcc/gcc-9.5.0/gcc-9.5.0.tar.gz --connections 1,8,16 --verify
