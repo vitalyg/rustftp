@@ -26,7 +26,7 @@ An ultra-high-performance, zero-dependency parallel pipelined **FTP & SFTP** tra
 - **fzf-Style Fuzzy Matching for `get` & `mirror` (`src/fuzzy.rs`)**:
   - Multi-token subsequence scoring (exact/prefix/word-boundary/consecutive bonuses) plus Damerau-Levenshtein typo tolerance (`deiban` -> `debian`).
   - `get -f / --fuzzy` resolves fuzzy filenames directly (`--top K`, `--all`, `--dry-run`), and exact `get` 404s automatically print top-3 fuzzy suggestions.
-  - `mirror -f / --fuzzy` fuzzy-resolves the remote directory itself, and `-m / --match <query>` fuzzy-filters files inside the mirrored tree.
+  - `mirror -f / --fuzzy` fuzzy-resolves the remote directory itself, and `-m / --match <query>` fuzzy-filters files inside the mirrored tree. For mixed letter-and-digit query tokens such as `s01e12`, literal matches are preferred when present; otherwise fuzzy matching is used.
 - **macOS Keychain Integration (`src/keychain.rs`)**:
   - Stores and auto-retrieves FTP (`ftp `) and SFTP (`ssh `) Internet Password items in the native macOS Keychain via stdin-piped `/usr/bin/security -i` + hex encoding (`-X`), so passwords never appear in `ps` argv or shell history.
   - Manages credentials with `rustftp auth set|get|delete`, automatically resolves passwords whenever `user@host` is used (or with `--keychain` to auto-discover the account too), supports `--save-keychain` and `--no-keychain`, and passes `-o UseKeychain=yes -o AddKeysToAgent=yes` to OpenSSH on macOS so SSH key passphrases in Keychain unlock seamlessly.

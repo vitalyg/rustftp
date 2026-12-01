@@ -287,7 +287,21 @@ pub fn mirror_directory(
 
     // 2. Apply optional fuzzy filter (`--match <query>`) across relative paths!
     let planned: Vec<PlannedFile> = if let Some(ref query) = mcfg.fuzzy_filter {
-        let ranked = fuzzy::rank_matches(query, &discovered, |f| &f.rel_path);
+        let mut ranked = fuzzy::rank_matches(query, &discovered, |f| &f.rel_path);
+        // Prefer literal alphanumeric identifiers, such as S01E12, when present.
+        // Fall back to fuzzy matching when no candidate contains the identifier.
+        for token in query.split_whitespace().filter(|token| {
+            token.chars().any(|c| c.is_ascii_digit())
+                && token.chars().any(|c| c.is_ascii_alphabetic())
+        }) {
+            let token = token.to_ascii_lowercase();
+            if ranked
+                .iter()
+                .any(|m| m.text.to_ascii_lowercase().contains(&token))
+            {
+                ranked.retain(|m| m.text.to_ascii_lowercase().contains(&token));
+            }
+        }
         ranked
             .into_iter()
             .map(|m| {
@@ -505,6 +519,10 @@ mod tests {
         std::fs::write(sub_a.join("alpine-extended-3.24.iso"), vec![0xABu8; 512 * 1024]).unwrap();
         std::fs::write(sub_a.join("alpine-standard-3.24.iso"), vec![0xCDu8; 256 * 1024]).unwrap();
         std::fs::write(sub_b.join("README.md"), b"hello rustftp mirror").unwrap();
+        let episodes = base.join("episodes");
+        std::fs::create_dir_all(&episodes).unwrap();
+        std::fs::write(episodes.join("White.Collar.S01E12.Bottlenecked.mkv"), b"episode 12").unwrap();
+        std::fs::write(episodes.join("White.Collar.S01E13.Front.Man.mkv"), b"episode 13").unwrap();
 
         let opts = SftpOptions {
             direct_subsystem: Some(subsys.to_string()),
@@ -548,6 +566,27 @@ mod tests {
         assert_eq!(st3.files_downloaded, 1);
         assert!(local_filt.join("releases/v1/alpine-extended-3.24.iso").exists());
         assert!(!local_filt.join("docs/README.md").exists());
+
+        // Episode identifiers select literal matches without losing fuzzy-only queries.
+        let episode_url = FtpUrl::parse(&format!("sftp://local{}", episodes.display())).unwrap();
+        let local_episode = base.join("local_episode");
+        mcfg.fuzzy_filter = Some("s01e12".to_string());
+        let st4 = mirror_directory(&episode_url, &local_episode, &cfg, &opts, &mcfg).unwrap();
+        assert_eq!(st4.files_matched, 1);
+        assert!(local_episode.join("White.Collar.S01E12.Bottlenecked.mkv").exists());
+        assert!(!local_episode.join("White.Collar.S01E13.Front.Man.mkv").exists());
+
+        let local_identifier_typo = base.join("local_identifier_typo");
+        mcfg.fuzzy_filter = Some("s01e1z".to_string());
+        let st_typo = mirror_directory(&episode_url, &local_identifier_typo, &cfg, &opts, &mcfg).unwrap();
+        assert!(st_typo.files_matched > 0);
+        assert!(local_identifier_typo.join("White.Collar.S01E12.Bottlenecked.mkv").exists());
+
+        let local_typo = base.join("local_typo");
+        mcfg.fuzzy_filter = Some("bottleneked".to_string());
+        let st5 = mirror_directory(&episode_url, &local_typo, &cfg, &opts, &mcfg).unwrap();
+        assert_eq!(st5.files_matched, 1);
+        assert!(local_typo.join("White.Collar.S01E12.Bottlenecked.mkv").exists());
 
         let _ = std::fs::remove_dir_all(&base);
     }
