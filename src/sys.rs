@@ -449,6 +449,17 @@ impl MmapSink {
             return Err(err);
         }
     }
+
+    /// Copy `data` directly into mapped file memory at `[offset .. offset + data.len())`.
+    /// Safety: Caller must guarantee non-overlapping writes across threads.
+    #[inline]
+    pub unsafe fn write_at_unchecked(&self, offset: u64, data: &[u8]) {
+        let off = offset as usize;
+        debug_assert!(off + data.len() <= self.len);
+        unsafe {
+            core::ptr::copy_nonoverlapping(data.as_ptr(), self.ptr.add(off), data.len());
+        }
+    }
 }
 
 impl Drop for MmapSink {

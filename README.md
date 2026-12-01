@@ -1,10 +1,15 @@
 # rustftp
 
-An ultra-high-performance, zero-dependency parallel pipelined FTP transfer engine in pure Rust — engineered and iteratively optimized using the [pi-autoresearch 2.0](https://davebcn87.github.io/pi-autoresearch/simpler-cheaper-faster-stronger.html) methodology to outperform `lftp` across both multi-GB/s local links and global high-BDP public FTP mirrors.
+An ultra-high-performance, zero-dependency parallel pipelined **FTP & SFTP** transfer engine in pure Rust — engineered and iteratively optimized using the [pi-autoresearch 2.0](https://davebcn87.github.io/pi-autoresearch/simpler-cheaper-faster-stronger.html) methodology to outperform `lftp` across both multi-GB/s local links and global high-BDP public mirrors.
 
 ## Architecture & Key Optimizations
 
 - **Zero External Crate Dependencies**: Pure Rust `std` + minimal POSIX FFI (`src/sys.rs`), compiled with `opt-level = 3`, fat LTO, `codegen-units = 1`, and `-C target-cpu=native`.
+- **Full Parallel SFTP v3 Engine (`src/sftp.rs`)**:
+  - **Native OpenSSH Transport (`ssh -s sftp`)**: Automatically supports `~/.ssh/config`, `ssh-agent`, hardware keys (FIDO2/ed25519-sk), `-i/--identity`, `--ssh-opt`, password URLs (`sftp://user:pass@host/path` via RAII `SSH_ASKPASS`), and hardware-accelerated `aes128-gcm@openssh.com` / `chacha20-poly1305` ciphers (`Compression=no`).
+  - **OpenSSH `limits@openssh.com` Auto-Negotiation**: Queries exact server `max_read_len` / `max_write_len` (255 KiB vs `lftp`'s 32 KiB default) with automatic short-read chunk adaptation for non-OpenSSH servers (Rebex, Dropbear, etc.).
+  - **Full-Duplex Deep Sliding-Window Pipelining**: Dedicated writer + reader per connection keeping up to `64–256` `SSH_FXP_READ` / `SSH_FXP_WRITE` packets in flight per worker (16+ MiB in flight per stream).
+  - **Multi-Core Parallel SFTP Downloads & Uploads**: Spawns `N` parallel SSH/SFTP workers scaling AES-GCM/ChaCha20 crypto across CPU cores — including **parallel multi-connection SFTP uploads (`put -n N`)**, and **zero-abort work stealing** (reusing open SFTP file handles with zero reconnects!).
 - **Hybrid Zero-Copy / Lock-Free Sink**:
   - **Single-stream (`-n 1`)**: Zero-copy `mmap(MAP_SHARED)` + `madvise(MADV_SEQUENTIAL)` receiving directly from the TCP socket into mapped page-cache memory (skipping intermediate userspace buffer allocation, extra `memcpy`, and `pwrite()` syscalls — zero `vm_map` lock contention).
   - **Parallel (`-n > 1`)**: Lock-free positional `pwrite()` (`FileExt::write_all_at`) with upfront `ftruncate()` pre-sizing (skipping synchronous copy-on-write APFS `F_PREALLOCATE` extent scans, which alone doubled APFS disk throughput!).
@@ -39,6 +44,16 @@ rustftp get \
   ftp://ftp.osuosl.org/pub/debian-cdimage/current/amd64/iso-cd/debian-13.8.0-amd64-netinst.iso \
   ftp://ftp.acc.umu.se/debian-cd/current/amd64/iso-cd/debian-13.8.0-amd64-netinst.iso \
   -n 24 --verify
+
+# Parallel SFTP download (uses ~/.ssh/config, ssh-agent, or -i key)
+rustftp get sftp://user@host/path/to/large.tar.zst -n 8 -i ~/.ssh/id_ed25519 --verify
+
+# Parallel multi-connection SFTP upload
+rustftp put ./backup.tar.zst sftp://user@host/backups/backup.tar.zst -n 8
+
+# SFTP directory listing & stat (with OpenSSH limits negotiation)
+rustftp ls sftp://demo:password@test.rebex.net/pub/example
+rustftp stat sftp://demo:password@test.rebex.net/pub/example/KeyGenerator.png
 
 # Head-to-head benchmark vs lftp (with bit-for-bit SHA-256 verification)
 rustftp bench ftp://ftp.gnu.org/gnu/gcc/gcc-9.5.0/gcc-9.5.0.tar.gz --connections 1,8,16 --verify
@@ -99,3 +114,12 @@ Every disk transfer below was verified **bit-for-bit identical** via SHA-256 bet
 | `ftp.nluug.nl` (Netherlands EU) | Alpine ISO (1,455.3 MB) | 16 | **24.54 MB/s** (59.32s) | 20.74 MB/s (70.18s) | **1.18x** | Saved 10.9s transatlantic; SHA-256 `a9d8cc8c…` |
 | `ftp.jaist.ac.jp` (Japan, 10-conn cap) | Arch Bootstrap (127.6 MB) | 16 | **9.64 MB/s** (13.24s) | 8.21 MB/s (15.54s) | **1.17x** | OS TCP auto-tuning + clean `421` cap handling |
 | **4-Mirror Striping** (`Berkeley + OSUOSL + SE + PL`) | Debian ISO (794.8 MB) | 24 | **117.21 MB/s** (6.78s) | *unsupported* | — | Bit-for-bit identical SHA-256 across 4 global mirrors |
+
+### 3. SFTP Engine Throughput (OpenSSH 10.5 `sftp-server`, 512 MiB APFS Disk, Verified SHA-256)
+
+| Direction | Conns | `rustftp 0.3.0` SFTP | Elapsed | Notes |
+|---|---:|---:|---:|---|
+| SFTP Download (`get`) | 1 | **2,885.7 MB/s (23.1 Gbps)** | 0.186s | Zero-copy `mmap` + `limits@openssh.com` (255 KiB × 64 inflight) |
+| SFTP Download (`get`) | 4 | **4,597.1 MB/s (36.8 Gbps)** | 0.117s | Lock-free parallel `pwrite()` |
+| SFTP Download (`get`) | 8 | **5,315.4 MB/s (42.5 Gbps)** | 0.101s | Bit-for-bit verified SHA-256 |
+| SFTP Upload (`put`) | 8 | **1,019.2 MB/s (8.15 Gbps)** | 0.527s | Parallel multi-connection pipelined `SSH_FXP_WRITE` |

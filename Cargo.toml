@@ -1,11 +1,11 @@
 [package]
 name = "rustftp"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 license = "MIT"
 readme = "README.md"
-description = "Ultra-high-performance parallel pipelined FTP transfer engine in pure Rust"
-keywords = ["ftp", "parallel", "performance", "networking", "cli"]
+description = "Ultra-high-performance parallel pipelined FTP & SFTP transfer engine in pure Rust"
+keywords = ["ftp", "sftp", "parallel", "performance", "networking"]
 categories = ["command-line-utilities", "network-programming"]
 
 [profile.release]

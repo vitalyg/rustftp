@@ -1,20 +1,33 @@
 use std::fmt;
 use std::net::{SocketAddr, ToSocketAddrs};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Scheme {
+    Ftp,
+    Sftp,
+}
+
 #[derive(Debug, Clone)]
 pub struct FtpUrl {
+    pub scheme: Scheme,
     pub host: String,
     pub port: u16,
     pub user: String,
     pub pass: String,
+    pub has_explicit_user: bool,
+    pub has_explicit_pass: bool,
     pub path: String,
 }
 
 impl FtpUrl {
     pub fn parse(raw: &str) -> Result<Self, String> {
-        let rest = raw
-            .strip_prefix("ftp://")
-            .ok_or_else(|| format!("URL must start with ftp://: {raw}"))?;
+        let (scheme, rest, default_port) = if let Some(r) = raw.strip_prefix("ftp://") {
+            (Scheme::Ftp, r, 21u16)
+        } else if let Some(r) = raw.strip_prefix("sftp://") {
+            (Scheme::Sftp, r, 22u16)
+        } else {
+            return Err(format!("URL must start with ftp:// or sftp://: {raw}"));
+        };
 
         let (authority, path_part) = match rest.find('/') {
             Some(idx) => (&rest[..idx], &rest[idx..]),
@@ -26,12 +39,25 @@ impl FtpUrl {
             None => (None, authority),
         };
 
-        let (user, pass) = match userinfo {
+        let (user, pass, has_explicit_user, has_explicit_pass) = match userinfo {
             Some(u) => match u.find(':') {
-                Some(idx) => (percent_decode(&u[..idx]), percent_decode(&u[idx + 1..])),
-                None => (percent_decode(u), String::new()),
+                Some(idx) => (
+                    percent_decode(&u[..idx]),
+                    percent_decode(&u[idx + 1..]),
+                    true,
+                    true,
+                ),
+                None => (percent_decode(u), String::new(), true, false),
             },
-            None => ("anonymous".to_string(), "rustftp@perf".to_string()),
+            None => match scheme {
+                Scheme::Ftp => (
+                    "anonymous".to_string(),
+                    "rustftp@perf".to_string(),
+                    false,
+                    false,
+                ),
+                Scheme::Sftp => (String::new(), String::new(), false, false),
+            },
         };
 
         let (host, port) = if hostport.starts_with('[') {
@@ -43,7 +69,7 @@ impl FtpUrl {
                 pstr.parse::<u16>()
                     .map_err(|_| format!("Invalid port in URL: {raw}"))?
             } else {
-                21
+                default_port
             };
             (h.to_string(), p)
         } else if let Some(idx) = hostport.rfind(':') {
@@ -53,7 +79,7 @@ impl FtpUrl {
                 .map_err(|_| format!("Invalid port in URL: {raw}"))?;
             (h.to_string(), p)
         } else {
-            (hostport.to_string(), 21)
+            (hostport.to_string(), default_port)
         };
 
         if host.is_empty() {
@@ -62,12 +88,19 @@ impl FtpUrl {
 
         let path = percent_decode(path_part);
         Ok(Self {
+            scheme,
             host,
             port,
             user,
             pass,
+            has_explicit_user,
+            has_explicit_pass,
             path,
         })
+    }
+
+    pub fn is_sftp(&self) -> bool {
+        self.scheme == Scheme::Sftp
     }
 
     pub fn filename(&self) -> String {
@@ -96,10 +129,14 @@ impl FtpUrl {
 
 impl fmt::Display for FtpUrl {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if self.port == 21 {
-            write!(f, "ftp://{}{}", self.host, self.path)
+        let (proto, def_port) = match self.scheme {
+            Scheme::Ftp => ("ftp", 21),
+            Scheme::Sftp => ("sftp", 22),
+        };
+        if self.port == def_port {
+            write!(f, "{proto}://{}{}", self.host, self.path)
         } else {
-            write!(f, "ftp://{}:{}{}", self.host, self.port, self.path)
+            write!(f, "{proto}://{}:{}{}", self.host, self.port, self.path)
         }
     }
 }
@@ -138,6 +175,7 @@ mod tests {
     #[test]
     fn parse_standard_urls() {
         let u = FtpUrl::parse("ftp://ftp.nluug.nl/pub/test%20file.iso").unwrap();
+        assert_eq!(u.scheme, Scheme::Ftp);
         assert_eq!(u.host, "ftp.nluug.nl");
         assert_eq!(u.port, 21);
         assert_eq!(u.user, "anonymous");
@@ -150,5 +188,19 @@ mod tests {
         assert_eq!(u2.host, "127.0.0.1");
         assert_eq!(u2.port, 2121);
         assert_eq!(u2.path, "/dir/a.bin");
+
+        let u3 = FtpUrl::parse("sftp://demo:password@test.rebex.net/pub/example/readme.txt").unwrap();
+        assert_eq!(u3.scheme, Scheme::Sftp);
+        assert_eq!(u3.port, 22);
+        assert_eq!(u3.user, "demo");
+        assert_eq!(u3.pass, "password");
+        assert!(u3.has_explicit_pass);
+        assert_eq!(u3.path, "/pub/example/readme.txt");
+
+        let u4 = FtpUrl::parse("sftp://myhost:2222/var/data.tar").unwrap();
+        assert_eq!(u4.scheme, Scheme::Sftp);
+        assert_eq!(u4.port, 2222);
+        assert!(!u4.has_explicit_user);
+        assert!(!u4.has_explicit_pass);
     }
 }

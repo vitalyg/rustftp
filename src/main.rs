@@ -2,11 +2,13 @@ mod engine;
 mod protocol;
 mod scheduler;
 mod server;
+mod sftp;
 mod sys;
 mod url;
 
 use crate::engine::{TransferConfig, TransferStats};
 use crate::server::{BenchFtpServer, WanSimConfig};
+use crate::sftp::SftpOptions;
 use crate::url::FtpUrl;
 use std::collections::HashMap;
 use std::env;
@@ -17,22 +19,22 @@ use std::time::{Duration, Instant};
 
 fn print_usage() {
     eprintln!(
-        r#"rustftp — Ultra-high-performance parallel pipelined FTP transfer engine
+        r#"rustftp — Ultra-high-performance parallel pipelined FTP & SFTP transfer engine
 
 USAGE:
-  rustftp get <ftp-url> [extra-mirror-urls...] [OPTIONS]
-  rustftp put <local-file> <ftp-url> [OPTIONS]
-  rustftp ls <ftp-url>
-  rustftp stat <ftp-url>
+  rustftp get <ftp|sftp-url> [extra-mirror-urls...] [OPTIONS]
+  rustftp put <local-file> <ftp|sftp-url> [OPTIONS]
+  rustftp ls <ftp|sftp-url> [SFTP OPTIONS]
+  rustftp stat <ftp|sftp-url> [SFTP OPTIONS]
   rustftp serve [root-dir] [--port <port>] [--mem-file <name:size_mb>]...
-  rustftp bench <ftp-url> [--connections <list>] [--runs <n>] [--null-sink] [--verify]
+  rustftp bench <ftp|sftp-url> [--connections <list>] [--runs <n>] [--null-sink] [--verify]
 
 OPTIONS (get / put):
   -o, --output <path>       Output file path (use /dev/null for pure network test)
-  -n, --connections <N>     Parallel connections (default: 16)
+  -n, --connections <N>     Parallel connections (default: 16; works for FTP get & SFTP get/put)
   --auto                    Auto-select optimal concurrency from measured RTT & mirrors
-  --buf-kb <KB>             Per-worker aligned buffer size in KiB (default: 1024)
-  --sock-buf-kb <KB>        TCP SO_RCVBUF/SO_SNDBUF in KiB (default: 0 = OS auto on WAN, 4096 on loopback)
+  --buf-kb <KB>             Per-worker aligned buffer size in KiB (default: 4096)
+  --sock-buf-kb <KB>        TCP SO_RCVBUF/SO_SNDBUF in KiB (default: 0 = OS auto on WAN, 4096/N on loopback)
   --min-chunk-kb <KB>       Minimum split size for work-stealing in KiB (default: 2048)
   --timeout <secs>          I/O timeout in seconds (default: 12)
   --no-pipeline             Disable FTP command pipelining
@@ -40,6 +42,13 @@ OPTIONS (get / put):
   --verify                  Compute & print SHA-256 of downloaded file
   -q, --quiet               Suppress live progress output
   --json                    Print machine-readable JSON stats
+
+SFTP OPTIONS:
+  -i, --identity <path>     SSH private key path (passed to ssh -i)
+  --ssh-opt <Key=Value>     Extra ssh -o option (repeatable)
+  --sftp-chunk-kb <KB>      Override SFTP read/write packet size in KiB (auto via limits@openssh.com)
+  --sftp-inflight <N>       Max pipelined SFTP requests in flight per connection (default: 64)
+  --sftp-server <path>      Direct local sftp-server binary (bypasses ssh for local testing)
 "#
     );
 }
@@ -60,7 +69,7 @@ fn main() {
         "bench" => cmd_bench(&args[1..]),
         "bench-local" => cmd_bench_local(&args[1..]),
         "bench-suite" => cmd_bench_suite(&args[1..]),
-        other if other.starts_with("ftp://") => cmd_get(&args),
+        other if other.starts_with("ftp://") || other.starts_with("sftp://") => cmd_get(&args),
         other => Err(format!("unknown subcommand: {other}")),
     };
 
@@ -72,6 +81,7 @@ fn main() {
 
 fn cmd_get(args: &[String]) -> Result<(), String> {
     let mut cfg = TransferConfig::default();
+    let mut sftp_opts = SftpOptions::default();
     let mut raw_urls: Vec<String> = Vec::new();
     let mut output: Option<PathBuf> = None;
     let mut json_out = false;
@@ -129,6 +139,38 @@ fn cmd_get(args: &[String]) -> Result<(), String> {
                     .map_err(|_| "invalid --timeout")?;
                 cfg.io_timeout = Duration::from_secs(s);
             }
+            "-i" | "--identity" => {
+                i += 1;
+                sftp_opts.identity = Some(args.get(i).ok_or("missing -i value")?.clone());
+            }
+            "--ssh-opt" => {
+                i += 1;
+                sftp_opts
+                    .ssh_opts
+                    .push(args.get(i).ok_or("missing --ssh-opt value")?.clone());
+            }
+            "--sftp-chunk-kb" => {
+                i += 1;
+                let kb: u32 = args
+                    .get(i)
+                    .ok_or("missing --sftp-chunk-kb")?
+                    .parse()
+                    .map_err(|_| "invalid --sftp-chunk-kb")?;
+                sftp_opts.chunk_bytes = Some(kb * 1024);
+            }
+            "--sftp-inflight" => {
+                i += 1;
+                sftp_opts.max_inflight = args
+                    .get(i)
+                    .ok_or("missing --sftp-inflight")?
+                    .parse()
+                    .map_err(|_| "invalid --sftp-inflight")?;
+            }
+            "--sftp-server" => {
+                i += 1;
+                sftp_opts.direct_subsystem =
+                    Some(args.get(i).ok_or("missing --sftp-server")?.clone());
+            }
             "--no-pipeline" => cfg.pipeline = false,
             "--direct-io" => cfg.direct_io = true,
             "--verify" => cfg.verify_sha256 = true,
@@ -146,7 +188,7 @@ fn cmd_get(args: &[String]) -> Result<(), String> {
     }
 
     if raw_urls.is_empty() {
-        return Err("missing <ftp-url>".to_string());
+        return Err("missing <ftp|sftp-url>".to_string());
     }
     let urls: Vec<FtpUrl> = raw_urls
         .iter()
@@ -154,21 +196,38 @@ fn cmd_get(args: &[String]) -> Result<(), String> {
         .collect::<Result<_, _>>()?;
     let out_path = output.unwrap_or_else(|| engine::default_output_path(&urls[0]));
 
-    let stats = engine::download(&urls, &out_path, &cfg)?;
+    let stats = if urls[0].is_sftp() {
+        if urls.iter().any(|u| !u.is_sftp()) {
+            return Err("cannot mix ftp:// and sftp:// mirrors in a single transfer".to_string());
+        }
+        sftp::download(&urls, &out_path, &cfg, &sftp_opts)?
+    } else {
+        engine::download(&urls, &out_path, &cfg)?
+    };
     if json_out {
         print_stats_json(&stats);
     } else {
-        print_stats_human(&stats, &out_path);
+        print_stats_human("Downloaded", &stats, &out_path);
     }
     Ok(())
 }
 
 fn cmd_put(args: &[String]) -> Result<(), String> {
     let mut cfg = TransferConfig::default();
+    cfg.connections = 4; // SFTP parallel upload default (FTP upload uses single STOR)
+    let mut sftp_opts = SftpOptions::default();
     let mut pos: Vec<String> = Vec::new();
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
+            "-n" | "--connections" => {
+                i += 1;
+                cfg.connections = args
+                    .get(i)
+                    .ok_or("missing -n value")?
+                    .parse()
+                    .map_err(|_| "invalid -n value")?;
+            }
             "--buf-kb" => {
                 i += 1;
                 cfg.buf_bytes = args
@@ -187,44 +246,133 @@ fn cmd_put(args: &[String]) -> Result<(), String> {
                     .map_err(|_| "invalid --sock-buf-kb")?
                     * 1024;
             }
+            "-i" | "--identity" => {
+                i += 1;
+                sftp_opts.identity = Some(args.get(i).ok_or("missing -i value")?.clone());
+            }
+            "--ssh-opt" => {
+                i += 1;
+                sftp_opts
+                    .ssh_opts
+                    .push(args.get(i).ok_or("missing --ssh-opt value")?.clone());
+            }
+            "--sftp-chunk-kb" => {
+                i += 1;
+                let kb: u32 = args
+                    .get(i)
+                    .ok_or("missing --sftp-chunk-kb")?
+                    .parse()
+                    .map_err(|_| "invalid --sftp-chunk-kb")?;
+                sftp_opts.chunk_bytes = Some(kb * 1024);
+            }
+            "--sftp-inflight" => {
+                i += 1;
+                sftp_opts.max_inflight = args
+                    .get(i)
+                    .ok_or("missing --sftp-inflight")?
+                    .parse()
+                    .map_err(|_| "invalid --sftp-inflight")?;
+            }
+            "--sftp-server" => {
+                i += 1;
+                sftp_opts.direct_subsystem =
+                    Some(args.get(i).ok_or("missing --sftp-server")?.clone());
+            }
             "-q" | "--quiet" => cfg.quiet = true,
             x => pos.push(x.to_string()),
         }
         i += 1;
     }
     if pos.len() < 2 {
-        return Err("usage: rustftp put <local-file> <ftp-url>".to_string());
+        return Err("usage: rustftp put <local-file> <ftp|sftp-url>".to_string());
     }
     let local = PathBuf::from(&pos[0]);
     let url = FtpUrl::parse(&pos[1])?;
-    let stats = engine::upload(&local, &url, &cfg)?;
-    print_stats_human(&stats, &local);
+    let stats = if url.is_sftp() {
+        sftp::upload(&local, &url, &cfg, &sftp_opts)?
+    } else {
+        engine::upload(&local, &url, &cfg)?
+    };
+    print_stats_human("Uploaded", &stats, &local);
     Ok(())
 }
 
+fn parse_sftp_meta_args(args: &[String]) -> Result<(FtpUrl, SftpOptions), String> {
+    let mut sftp_opts = SftpOptions::default();
+    let mut raw: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-i" | "--identity" => {
+                i += 1;
+                sftp_opts.identity = Some(args.get(i).ok_or("missing -i value")?.clone());
+            }
+            "--ssh-opt" => {
+                i += 1;
+                sftp_opts
+                    .ssh_opts
+                    .push(args.get(i).ok_or("missing --ssh-opt value")?.clone());
+            }
+            "--sftp-server" => {
+                i += 1;
+                sftp_opts.direct_subsystem =
+                    Some(args.get(i).ok_or("missing --sftp-server")?.clone());
+            }
+            other if !other.starts_with('-') => raw = Some(other.to_string()),
+            flag => return Err(format!("unknown option: {flag}")),
+        }
+        i += 1;
+    }
+    let url_str = raw.ok_or("missing <ftp|sftp-url>")?;
+    Ok((FtpUrl::parse(&url_str)?, sftp_opts))
+}
+
 fn cmd_ls(args: &[String]) -> Result<(), String> {
-    let raw = args.first().ok_or("usage: rustftp ls <ftp-url>")?;
-    let url = FtpUrl::parse(raw)?;
-    let listing = engine::list_remote(&url, &TransferConfig::default())?;
+    let (url, sftp_opts) = parse_sftp_meta_args(args)?;
+    let listing = if url.is_sftp() {
+        sftp::list_remote(&url, &TransferConfig::default(), &sftp_opts)?
+    } else {
+        engine::list_remote(&url, &TransferConfig::default())?
+    };
     print!("{listing}");
     Ok(())
 }
 
 fn cmd_stat(args: &[String]) -> Result<(), String> {
-    let raw = args.first().ok_or("usage: rustftp stat <ftp-url>")?;
-    let url = FtpUrl::parse(raw)?;
-    let (addr, caps) = engine::stat_remote(&url, &TransferConfig::default())?;
-    println!("URL:       {url}");
-    println!("Resolved:  {addr}");
-    println!(
-        "Size:      {}",
-        caps.file_size
-            .map(|s| format!("{s} bytes ({:.2} MB)", s as f64 / 1e6))
-            .unwrap_or_else(|| "unknown".to_string())
-    );
-    println!("REST:      {}", caps.supports_rest);
-    println!("EPSV:      {}", caps.supports_epsv);
-    println!("Pipeline:  {}", caps.supports_pipeline);
+    let (url, sftp_opts) = parse_sftp_meta_args(args)?;
+    if url.is_sftp() {
+        let st = sftp::stat_remote(&url, &TransferConfig::default(), &sftp_opts)?;
+        println!("URL:            {url}");
+        println!("Protocol:       SFTP v{}", st.server_version);
+        println!(
+            "Size:           {}",
+            st.size
+                .map(|s| format!("{s} bytes ({:.2} MB)", s as f64 / 1e6))
+                .unwrap_or_else(|| "unknown".to_string())
+        );
+        if let Some(p) = st.permissions {
+            println!("Permissions:    {:o}", p & 0o7777);
+        }
+        println!("OpenSSH limits: {}", st.has_openssh_limits);
+        println!(
+            "Chunk sizes:    read={} KiB, write={} KiB",
+            st.max_read_len / 1024,
+            st.max_write_len / 1024
+        );
+    } else {
+        let (addr, caps) = engine::stat_remote(&url, &TransferConfig::default())?;
+        println!("URL:       {url}");
+        println!("Resolved:  {addr}");
+        println!(
+            "Size:      {}",
+            caps.file_size
+                .map(|s| format!("{s} bytes ({:.2} MB)", s as f64 / 1e6))
+                .unwrap_or_else(|| "unknown".to_string())
+        );
+        println!("REST:      {}", caps.supports_rest);
+        println!("EPSV:      {}", caps.supports_epsv);
+        println!("Pipeline:  {}", caps.supports_pipeline);
+    }
     Ok(())
 }
 
@@ -560,7 +708,11 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
             cfg.connections = n;
             cfg.quiet = true;
             cfg.verify_sha256 = verify && !null_sink;
-            let stats = engine::download(&[url.clone()], &out_rust, &cfg)?;
+            let stats = if url.is_sftp() {
+                sftp::download(&[url.clone()], &out_rust, &cfg, &SftpOptions::default())?
+            } else {
+                engine::download(&[url.clone()], &out_rust, &cfg)?
+            };
             if let Some(ref h) = stats.sha256 {
                 if let Some(ref expected) = ref_sha {
                     if expected != h {
@@ -648,9 +800,9 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-fn print_stats_human(s: &TransferStats, out: &PathBuf) {
+fn print_stats_human(verb: &str, s: &TransferStats, out: &PathBuf) {
     println!(
-        "Downloaded {:.2} MB ({} bytes) -> {} in {:.3}s",
+        "{verb} {:.2} MB ({} bytes) -> {} in {:.3}s",
         s.bytes as f64 / 1e6,
         s.bytes,
         out.display(),
