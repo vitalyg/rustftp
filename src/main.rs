@@ -1,0 +1,698 @@
+mod engine;
+mod protocol;
+mod scheduler;
+mod server;
+mod sys;
+mod url;
+
+use crate::engine::{TransferConfig, TransferStats};
+use crate::server::{BenchFtpServer, WanSimConfig};
+use crate::url::FtpUrl;
+use std::collections::HashMap;
+use std::env;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::PathBuf;
+use std::process::{self, Command};
+use std::time::{Duration, Instant};
+
+fn print_usage() {
+    eprintln!(
+        r#"rustftp — Ultra-high-performance parallel pipelined FTP transfer engine
+
+USAGE:
+  rustftp get <ftp-url> [extra-mirror-urls...] [OPTIONS]
+  rustftp put <local-file> <ftp-url> [OPTIONS]
+  rustftp ls <ftp-url>
+  rustftp stat <ftp-url>
+  rustftp serve [root-dir] [--port <port>] [--mem-file <name:size_mb>]...
+  rustftp bench <ftp-url> [--connections <list>] [--runs <n>] [--null-sink] [--verify]
+
+OPTIONS (get / put):
+  -o, --output <path>       Output file path (use /dev/null for pure network test)
+  -n, --connections <N>     Parallel connections (default: 16)
+  --auto                    Auto-select optimal concurrency from measured RTT & mirrors
+  --buf-kb <KB>             Per-worker aligned buffer size in KiB (default: 1024)
+  --sock-buf-kb <KB>        TCP SO_RCVBUF/SO_SNDBUF in KiB (default: 0 = OS auto on WAN, 4096 on loopback)
+  --min-chunk-kb <KB>       Minimum split size for work-stealing in KiB (default: 2048)
+  --timeout <secs>          I/O timeout in seconds (default: 12)
+  --no-pipeline             Disable FTP command pipelining
+  --direct-io               Enable OS cache bypass (F_NOCACHE on macOS)
+  --verify                  Compute & print SHA-256 of downloaded file
+  -q, --quiet               Suppress live progress output
+  --json                    Print machine-readable JSON stats
+"#
+    );
+}
+
+fn main() {
+    let args: Vec<String> = env::args().skip(1).collect();
+    if args.is_empty() || args[0] == "-h" || args[0] == "--help" {
+        print_usage();
+        return;
+    }
+
+    let res = match args[0].as_str() {
+        "get" => cmd_get(&args[1..]),
+        "put" => cmd_put(&args[1..]),
+        "ls" => cmd_ls(&args[1..]),
+        "stat" => cmd_stat(&args[1..]),
+        "serve" => cmd_serve(&args[1..]),
+        "bench" => cmd_bench(&args[1..]),
+        "bench-local" => cmd_bench_local(&args[1..]),
+        "bench-suite" => cmd_bench_suite(&args[1..]),
+        other if other.starts_with("ftp://") => cmd_get(&args),
+        other => Err(format!("unknown subcommand: {other}")),
+    };
+
+    if let Err(e) = res {
+        eprintln!("error: {e}");
+        process::exit(1);
+    }
+}
+
+fn cmd_get(args: &[String]) -> Result<(), String> {
+    let mut cfg = TransferConfig::default();
+    let mut raw_urls: Vec<String> = Vec::new();
+    let mut output: Option<PathBuf> = None;
+    let mut json_out = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-o" | "--output" => {
+                i += 1;
+                output = Some(PathBuf::from(args.get(i).ok_or("missing -o value")?));
+            }
+            "-n" | "--connections" => {
+                i += 1;
+                cfg.connections = args
+                    .get(i)
+                    .ok_or("missing -n value")?
+                    .parse()
+                    .map_err(|_| "invalid -n value")?;
+                cfg.auto_connections = false;
+            }
+            "--auto" => cfg.auto_connections = true,
+            "--buf-kb" => {
+                i += 1;
+                let kb: usize = args
+                    .get(i)
+                    .ok_or("missing --buf-kb value")?
+                    .parse()
+                    .map_err(|_| "invalid --buf-kb")?;
+                cfg.buf_bytes = kb * 1024;
+            }
+            "--sock-buf-kb" => {
+                i += 1;
+                let kb: usize = args
+                    .get(i)
+                    .ok_or("missing --sock-buf-kb value")?
+                    .parse()
+                    .map_err(|_| "invalid --sock-buf-kb")?;
+                cfg.sock_buf_bytes = kb * 1024;
+            }
+            "--min-chunk-kb" => {
+                i += 1;
+                let kb: u64 = args
+                    .get(i)
+                    .ok_or("missing --min-chunk-kb value")?
+                    .parse()
+                    .map_err(|_| "invalid --min-chunk-kb")?;
+                cfg.min_split_bytes = kb * 1024;
+            }
+            "--timeout" => {
+                i += 1;
+                let s: u64 = args
+                    .get(i)
+                    .ok_or("missing --timeout value")?
+                    .parse()
+                    .map_err(|_| "invalid --timeout")?;
+                cfg.io_timeout = Duration::from_secs(s);
+            }
+            "--no-pipeline" => cfg.pipeline = false,
+            "--direct-io" => cfg.direct_io = true,
+            "--verify" => cfg.verify_sha256 = true,
+            "-q" | "--quiet" => cfg.quiet = true,
+            "--json" => {
+                json_out = true;
+                cfg.quiet = true;
+            }
+            flag if flag.starts_with('-') => {
+                return Err(format!("unknown option: {flag}"));
+            }
+            u => raw_urls.push(u.to_string()),
+        }
+        i += 1;
+    }
+
+    if raw_urls.is_empty() {
+        return Err("missing <ftp-url>".to_string());
+    }
+    let urls: Vec<FtpUrl> = raw_urls
+        .iter()
+        .map(|s| FtpUrl::parse(s))
+        .collect::<Result<_, _>>()?;
+    let out_path = output.unwrap_or_else(|| engine::default_output_path(&urls[0]));
+
+    let stats = engine::download(&urls, &out_path, &cfg)?;
+    if json_out {
+        print_stats_json(&stats);
+    } else {
+        print_stats_human(&stats, &out_path);
+    }
+    Ok(())
+}
+
+fn cmd_put(args: &[String]) -> Result<(), String> {
+    let mut cfg = TransferConfig::default();
+    let mut pos: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--buf-kb" => {
+                i += 1;
+                cfg.buf_bytes = args
+                    .get(i)
+                    .ok_or("missing --buf-kb")?
+                    .parse::<usize>()
+                    .map_err(|_| "invalid --buf-kb")?
+                    * 1024;
+            }
+            "--sock-buf-kb" => {
+                i += 1;
+                cfg.sock_buf_bytes = args
+                    .get(i)
+                    .ok_or("missing --sock-buf-kb")?
+                    .parse::<usize>()
+                    .map_err(|_| "invalid --sock-buf-kb")?
+                    * 1024;
+            }
+            "-q" | "--quiet" => cfg.quiet = true,
+            x => pos.push(x.to_string()),
+        }
+        i += 1;
+    }
+    if pos.len() < 2 {
+        return Err("usage: rustftp put <local-file> <ftp-url>".to_string());
+    }
+    let local = PathBuf::from(&pos[0]);
+    let url = FtpUrl::parse(&pos[1])?;
+    let stats = engine::upload(&local, &url, &cfg)?;
+    print_stats_human(&stats, &local);
+    Ok(())
+}
+
+fn cmd_ls(args: &[String]) -> Result<(), String> {
+    let raw = args.first().ok_or("usage: rustftp ls <ftp-url>")?;
+    let url = FtpUrl::parse(raw)?;
+    let listing = engine::list_remote(&url, &TransferConfig::default())?;
+    print!("{listing}");
+    Ok(())
+}
+
+fn cmd_stat(args: &[String]) -> Result<(), String> {
+    let raw = args.first().ok_or("usage: rustftp stat <ftp-url>")?;
+    let url = FtpUrl::parse(raw)?;
+    let (addr, caps) = engine::stat_remote(&url, &TransferConfig::default())?;
+    println!("URL:       {url}");
+    println!("Resolved:  {addr}");
+    println!(
+        "Size:      {}",
+        caps.file_size
+            .map(|s| format!("{s} bytes ({:.2} MB)", s as f64 / 1e6))
+            .unwrap_or_else(|| "unknown".to_string())
+    );
+    println!("REST:      {}", caps.supports_rest);
+    println!("EPSV:      {}", caps.supports_epsv);
+    println!("Pipeline:  {}", caps.supports_pipeline);
+    Ok(())
+}
+
+fn cmd_serve(args: &[String]) -> Result<(), String> {
+    let mut root = PathBuf::from(".");
+    let mut port: u16 = 2121;
+    let mut mem_files: HashMap<String, u64> = HashMap::new();
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--port" | "-p" => {
+                i += 1;
+                port = args
+                    .get(i)
+                    .ok_or("missing --port")?
+                    .parse()
+                    .map_err(|_| "invalid port")?;
+            }
+            "--mem-file" => {
+                i += 1;
+                let spec = args.get(i).ok_or("missing --mem-file")?;
+                let (name, mb_str) = spec
+                    .split_once(':')
+                    .ok_or("expected --mem-file <name>:<size_mb>")?;
+                let mb: u64 = mb_str.parse().map_err(|_| "invalid size_mb")?;
+                mem_files.insert(name.to_string(), mb * 1024 * 1024);
+            }
+            p if !p.starts_with('-') => root = PathBuf::from(p),
+            other => return Err(format!("unknown serve option: {other}")),
+        }
+        i += 1;
+    }
+
+    let srv = BenchFtpServer::new(root, mem_files);
+    srv.run(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port))
+        .map_err(|e| format!("server error: {e}"))
+}
+
+/// Fixed, low-variance pi-autoresearch 2.0 benchmark suite:
+/// Warmup + median of N trials across 4 complementary workloads + bit-exact SHA-256 checks.
+/// Prints stage timings and `METRIC <name>=<value>` lines.
+fn cmd_bench_suite(args: &[String]) -> Result<(), String> {
+    let mut trials: usize = 3;
+    let mut check_only = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--trials" => {
+                i += 1;
+                trials = args
+                    .get(i)
+                    .ok_or("missing --trials")?
+                    .parse()
+                    .map_err(|_| "invalid --trials")?;
+            }
+            "--check-only" => check_only = true,
+            other => return Err(format!("unknown bench-suite arg: {other}")),
+        }
+        i += 1;
+    }
+
+    let tmp_dir = PathBuf::from("/tmp/rustftp_auto_bench");
+    let _ = std::fs::create_dir_all(&tmp_dir);
+
+    // 1. Start fast local server (1 GiB + 2 GiB + 64 MiB virtual files)
+    let mut mem_fast = HashMap::new();
+    mem_fast.insert("f1g.bin".to_string(), 1024 * 1024 * 1024);
+    mem_fast.insert("f2g.bin".to_string(), 2048 * 1024 * 1024);
+    mem_fast.insert("f64m.bin".to_string(), 64 * 1024 * 1024);
+    let srv_fast = BenchFtpServer::new(tmp_dir.clone(), mem_fast);
+    let addr_fast = srv_fast
+        .spawn_background(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+        .map_err(|e| format!("fast server bind: {e}"))?;
+
+    // Expected SHA-256 for our deterministic 4 MiB PRNG pattern at 1 GiB and 64 MiB
+    const EXPECTED_SHA_1G: &str =
+        "bc6bafce75608c8e8a82766d0a6f5569da87f1f8a68befd8bae079e3045e3c45";
+
+    let url_1g = FtpUrl::parse(&format!("ftp://{addr_fast}/f1g.bin"))?;
+    let url_2g = FtpUrl::parse(&format!("ftp://{addr_fast}/f2g.bin"))?;
+    let url_64m = FtpUrl::parse(&format!("ftp://{addr_fast}/f64m.bin"))?;
+
+    if check_only {
+        // Strict correctness check: verify 1 GiB at n=1 & n=16, plus WAN-sim 64 MiB at n=16
+        let mut cfg = TransferConfig::default();
+        cfg.quiet = true;
+        cfg.verify_sha256 = true;
+
+        cfg.connections = 1;
+        let out1 = tmp_dir.join("chk_1g_1c.bin");
+        let s1 = engine::download(&[url_1g.clone()], &out1, &cfg)?;
+        let _ = std::fs::remove_file(&out1);
+        if s1.sha256.as_deref() != Some(EXPECTED_SHA_1G) {
+            return Err(format!("1G 1c SHA mismatch: {:?}", s1.sha256));
+        }
+
+        cfg.connections = 16;
+        let out16 = tmp_dir.join("chk_1g_16c.bin");
+        let s16 = engine::download(&[url_1g.clone()], &out16, &cfg)?;
+        let _ = std::fs::remove_file(&out16);
+        if s16.sha256.as_deref() != Some(EXPECTED_SHA_1G) {
+            return Err(format!("1G 16c SHA mismatch: {:?}", s16.sha256));
+        }
+
+        // Reference 64 MiB SHA from 1c fast server, then verify WAN-sim 16c matches bit-for-bit
+        cfg.connections = 1;
+        let out_ref = tmp_dir.join("chk_64m_ref.bin");
+        let s_ref = engine::download(&[url_64m], &out_ref, &cfg)?;
+        let _ = std::fs::remove_file(&out_ref);
+
+        let mut mem_wan = HashMap::new();
+        mem_wan.insert("f64m.bin".to_string(), 64 * 1024 * 1024);
+        let srv_wan = BenchFtpServer::with_wan_sim(
+            tmp_dir.clone(),
+            mem_wan,
+            WanSimConfig {
+                rtt_ms: 40,
+                per_conn_bps: 4 * 1024 * 1024,
+                straggler_bps: 400 * 1024,
+                max_conns: 10,
+            },
+        );
+        let addr_wan = srv_wan
+            .spawn_background(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+            .map_err(|e| format!("wan server bind: {e}"))?;
+        let url_wan = FtpUrl::parse(&format!("ftp://{addr_wan}/f64m.bin"))?;
+
+        cfg.connections = 16;
+        let out_wan = tmp_dir.join("chk_64m_wan.bin");
+        let s_wan = engine::download(&[url_wan], &out_wan, &cfg)?;
+        let _ = std::fs::remove_file(&out_wan);
+        if s_wan.sha256 != s_ref.sha256 {
+            return Err(format!(
+                "64M WAN-sim SHA mismatch: {:?} != {:?}",
+                s_wan.sha256, s_ref.sha256
+            ));
+        }
+        println!("CHECKS OK (1G 1c, 1G 16c, 64M WAN-sim 16c bit-for-bit verified)");
+        return Ok(());
+    }
+
+    let median = |vals: &mut Vec<f64>| -> f64 {
+        vals.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        vals[vals.len() / 2]
+    };
+
+    let mut cfg = TransferConfig::default();
+    cfg.quiet = true;
+
+    // Stage 1: disk_1c (1 GiB -> APFS disk, 1 connection)
+    let t_s1 = Instant::now();
+    cfg.connections = 1;
+    let out_disk = tmp_dir.join("bench_disk.bin");
+    let _ = engine::download(&[url_1g.clone()], &out_disk, &cfg)?; // warmup
+    let _ = std::fs::remove_file(&out_disk);
+    let mut vals_d1 = Vec::with_capacity(trials);
+    for _ in 0..trials {
+        let s = engine::download(&[url_1g.clone()], &out_disk, &cfg)?;
+        vals_d1.push(s.throughput_mbps);
+        let _ = std::fs::remove_file(&out_disk);
+    }
+    let disk_1c_mbps = median(&mut vals_d1);
+    let stage1_ms = t_s1.elapsed().as_millis();
+
+    // Stage 2: disk_16c (1 GiB -> APFS disk, 16 connections)
+    let t_s2 = Instant::now();
+    cfg.connections = 16;
+    let _ = engine::download(&[url_1g.clone()], &out_disk, &cfg)?; // warmup
+    let _ = std::fs::remove_file(&out_disk);
+    let mut vals_d16 = Vec::with_capacity(trials);
+    for _ in 0..trials {
+        let s = engine::download(&[url_1g.clone()], &out_disk, &cfg)?;
+        vals_d16.push(s.throughput_mbps);
+        let _ = std::fs::remove_file(&out_disk);
+    }
+    let disk_16c_mbps = median(&mut vals_d16);
+    let stage2_ms = t_s2.elapsed().as_millis();
+
+    // Stage 3: null_16c (2 GiB -> /dev/null, 16 connections — pure multi-core TCP engine)
+    let t_s3 = Instant::now();
+    cfg.connections = 16;
+    let null_path = PathBuf::from("/dev/null");
+    let _ = engine::download(&[url_2g.clone()], &null_path, &cfg)?; // warmup
+    let mut vals_n16 = Vec::with_capacity(trials);
+    for _ in 0..trials {
+        let s = engine::download(&[url_2g.clone()], &null_path, &cfg)?;
+        vals_n16.push(s.throughput_mbps);
+    }
+    let null_16c_mbps = median(&mut vals_n16);
+    let stage3_ms = t_s3.elapsed().as_millis();
+
+    // Stage 4: wan_straggler (64 MiB, 40ms RTT, 4 MB/s normal, 0.4 MB/s straggler, 10-conn cap, -n 16)
+    let t_s4 = Instant::now();
+    let mut vals_wan = Vec::with_capacity(trials);
+    for _ in 0..trials {
+        let mut mem_wan = HashMap::new();
+        mem_wan.insert("f64m.bin".to_string(), 64 * 1024 * 1024);
+        let srv_wan = BenchFtpServer::with_wan_sim(
+            tmp_dir.clone(),
+            mem_wan,
+            WanSimConfig {
+                rtt_ms: 40,
+                per_conn_bps: 4 * 1024 * 1024,
+                straggler_bps: 400 * 1024,
+                max_conns: 10,
+            },
+        );
+        let addr_wan = srv_wan
+            .spawn_background(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+            .map_err(|e| format!("wan server bind: {e}"))?;
+        let url_wan = FtpUrl::parse(&format!("ftp://{addr_wan}/f64m.bin"))?;
+        cfg.connections = 16;
+        let s = engine::download(&[url_wan], &out_disk, &cfg)?;
+        vals_wan.push(s.throughput_mbps);
+        let _ = std::fs::remove_file(&out_disk);
+    }
+    let wan_straggler_mbps = median(&mut vals_wan);
+    let stage4_ms = t_s4.elapsed().as_millis();
+
+    let composite_score =
+        (disk_1c_mbps * disk_16c_mbps * null_16c_mbps * (wan_straggler_mbps * 100.0)).powf(0.25);
+
+    println!("STAGE disk_1c_ms={stage1_ms}");
+    println!("STAGE disk_16c_ms={stage2_ms}");
+    println!("STAGE null_16c_ms={stage3_ms}");
+    println!("STAGE wan_straggler_ms={stage4_ms}");
+    println!("METRIC disk_1c_mbps={disk_1c_mbps:.2}");
+    println!("METRIC disk_16c_mbps={disk_16c_mbps:.2}");
+    println!("METRIC null_16c_mbps={null_16c_mbps:.2}");
+    println!("METRIC wan_straggler_mbps={wan_straggler_mbps:.2}");
+    println!("METRIC composite_score={composite_score:.2}");
+    Ok(())
+}
+
+fn find_lftp() -> String {
+    for cand in ["/opt/homebrew/bin/lftp", "/usr/local/bin/lftp", "/usr/bin/lftp", "lftp"] {
+        if std::path::Path::new(cand).exists() || cand == "lftp" {
+            return cand.to_string();
+        }
+    }
+    "lftp".to_string()
+}
+
+fn cmd_bench_local(args: &[String]) -> Result<(), String> {
+    let mut size_mb: u64 = 1024;
+    let mut pass_args: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == "--size-mb" {
+            i += 1;
+            size_mb = args
+                .get(i)
+                .ok_or("missing --size-mb")?
+                .parse()
+                .map_err(|_| "invalid --size-mb")?;
+        } else {
+            pass_args.push(args[i].clone());
+        }
+        i += 1;
+    }
+
+    let mut mem_files = HashMap::new();
+    let fname = format!("test_{size_mb}m.bin");
+    mem_files.insert(fname.clone(), size_mb * 1024 * 1024);
+    let srv = BenchFtpServer::new(PathBuf::from("/tmp"), mem_files);
+    let addr = srv
+        .spawn_background(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+        .map_err(|e| format!("failed to start local bench server: {e}"))?;
+
+    let mut full_args = vec![format!("ftp://{addr}/{fname}")];
+    full_args.extend(pass_args);
+    cmd_bench(&full_args)
+}
+
+fn cmd_bench(args: &[String]) -> Result<(), String> {
+    let mut url_str: Option<String> = None;
+    let mut conns_list: Vec<usize> = vec![1, 8, 16, 32];
+    let mut runs: usize = 1;
+    let mut null_sink = false;
+    let mut verify = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--connections" | "-c" => {
+                i += 1;
+                let s = args.get(i).ok_or("missing --connections")?;
+                conns_list = s
+                    .split(',')
+                    .map(|p| p.trim().parse::<usize>())
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|_| "invalid --connections list")?;
+            }
+            "--runs" => {
+                i += 1;
+                runs = args
+                    .get(i)
+                    .ok_or("missing --runs")?
+                    .parse()
+                    .map_err(|_| "invalid --runs")?;
+            }
+            "--null-sink" => null_sink = true,
+            "--verify" => verify = true,
+            u if !u.starts_with('-') => url_str = Some(u.to_string()),
+            other => return Err(format!("unknown bench option: {other}")),
+        }
+        i += 1;
+    }
+
+    let raw_url = url_str.ok_or("usage: rustftp bench <ftp-url> [options]")?;
+    let url = FtpUrl::parse(&raw_url)?;
+    let tmp_dir = PathBuf::from("/tmp/rustftp_bench");
+    let _ = std::fs::create_dir_all(&tmp_dir);
+
+    println!("Benchmark Target: {raw_url}");
+    println!(
+        "| Tool | Connections | Time (s) | Speed (MB/s) | Speed (MiB/s) | Notes |"
+    );
+    println!("|---|---:|---:|---:|---:|---|");
+
+    let mut ref_sha: Option<String> = None;
+
+    for &n in &conns_list {
+        for r in 0..runs {
+            // 1. rustftp
+            let out_rust = if null_sink {
+                PathBuf::from("/dev/null")
+            } else {
+                tmp_dir.join(format!("rust_{n}_{r}.bin"))
+            };
+            let mut cfg = TransferConfig::default();
+            cfg.connections = n;
+            cfg.quiet = true;
+            cfg.verify_sha256 = verify && !null_sink;
+            let stats = engine::download(&[url.clone()], &out_rust, &cfg)?;
+            if let Some(ref h) = stats.sha256 {
+                if let Some(ref expected) = ref_sha {
+                    if expected != h {
+                        return Err(format!("SHA-256 mismatch for rustftp -n {n}!"));
+                    }
+                } else {
+                    ref_sha = Some(h.clone());
+                }
+            }
+            let note = format!(
+                "peak={}, steals={}, ext={}, cap={}",
+                stats.peak_workers, stats.steals, stats.extensions, stats.server_cap_hit
+            );
+            println!(
+                "| **rustftp** | {n} | {:.3} | **{:.2}** | {:.2} | {note} |",
+                stats.elapsed.as_secs_f64(),
+                stats.throughput_mbps,
+                stats.throughput_mibps
+            );
+            if !null_sink {
+                let _ = std::fs::remove_file(&out_rust);
+            }
+
+            // 2. lftp
+            let out_lftp = if null_sink {
+                PathBuf::from("/dev/null")
+            } else {
+                tmp_dir.join(format!("lftp_{n}_{r}.bin"))
+            };
+            if !null_sink {
+                let _ = std::fs::remove_file(&out_lftp);
+            }
+            let lftp_bin = find_lftp();
+            let lftp_cmd = if n == 1 {
+                format!(
+                    "set net:timeout 15; set net:max-retries 2; set xfer:clobber on; get {} -o {}; quit",
+                    raw_url,
+                    out_lftp.display()
+                )
+            } else {
+                format!(
+                    "set net:timeout 15; set net:max-retries 2; set xfer:clobber on; set pget:default-n {n}; pget -n {n} {} -o {}; quit",
+                    raw_url,
+                    out_lftp.display()
+                )
+            };
+            let t0 = Instant::now();
+            let status = Command::new(&lftp_bin)
+                .args(["-e", &lftp_cmd])
+                .status()
+                .map_err(|e| format!("failed to run {lftp_bin}: {e}"))?;
+            let dt = t0.elapsed();
+            if !status.success() {
+                println!("| lftp | {n} | FAILED | - | - | exit {:?} |", status.code());
+            } else {
+                if verify && !null_sink {
+                    let h = sys::sha256_file(&out_lftp)
+                        .map_err(|e| format!("lftp sha256 error: {e}"))?;
+                    if let Some(ref expected) = ref_sha {
+                        if expected != &h {
+                            return Err(format!("SHA-256 mismatch vs lftp at n={n}!"));
+                        }
+                    } else {
+                        ref_sha = Some(h);
+                    }
+                }
+                let secs = dt.as_secs_f64().max(1e-9);
+                let mbps = (stats.bytes as f64 / 1e6) / secs;
+                let mibps = (stats.bytes as f64 / (1024.0 * 1024.0)) / secs;
+                let speedup = stats.throughput_mbps / mbps.max(1e-9);
+                println!(
+                    "| lftp | {n} | {:.3} | {:.2} | {:.2} | rustftp is {:.2}x |",
+                    secs, mbps, mibps, speedup
+                );
+            }
+            if !null_sink {
+                let _ = std::fs::remove_file(&out_lftp);
+            }
+        }
+    }
+
+    if let Some(h) = ref_sha {
+        println!("\nVerified SHA-256 (bit-for-bit identical): `{h}`");
+    }
+    Ok(())
+}
+
+fn print_stats_human(s: &TransferStats, out: &PathBuf) {
+    println!(
+        "Downloaded {:.2} MB ({} bytes) -> {} in {:.3}s",
+        s.bytes as f64 / 1e6,
+        s.bytes,
+        out.display(),
+        s.elapsed.as_secs_f64()
+    );
+    println!(
+        "Throughput: {:.2} MB/s ({:.2} MiB/s | {:.2} Gbps)",
+        s.throughput_mbps,
+        s.throughput_mibps,
+        (s.throughput_mbps * 8.0) / 1000.0
+    );
+    println!(
+        "Parallelism: peak {}/{} conns (server_cap={}) | steals={}, contiguous_ext={}, hedges={}",
+        s.peak_workers,
+        s.requested_workers,
+        s.server_cap_hit,
+        s.steals,
+        s.extensions,
+        s.hedges
+    );
+    if let Some(ref h) = s.sha256 {
+        println!("SHA-256:    {h}");
+    }
+}
+
+fn print_stats_json(s: &TransferStats) {
+    println!(
+        "{{\"bytes\":{},\"elapsed_s\":{:.6},\"mb_per_s\":{:.3},\"mib_per_s\":{:.3},\"gbps\":{:.4},\"peak_workers\":{},\"requested_workers\":{},\"server_cap_hit\":{},\"steals\":{},\"extensions\":{},\"hedges\":{},\"sha256\":{}}}",
+        s.bytes,
+        s.elapsed.as_secs_f64(),
+        s.throughput_mbps,
+        s.throughput_mibps,
+        (s.throughput_mbps * 8.0) / 1000.0,
+        s.peak_workers,
+        s.requested_workers,
+        s.server_cap_hit,
+        s.steals,
+        s.extensions,
+        s.hedges,
+        s.sha256
+            .as_ref()
+            .map(|h| format!("\"{h}\""))
+            .unwrap_or_else(|| "null".to_string())
+    );
+}

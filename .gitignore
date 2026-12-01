@@ -1,0 +1,8 @@
+/target/
+**/*.rs.bk
+.DS_Store
+.auto/best_src/
+*.iso
+*.bin
+*.tar.gz
+*.tar.zst

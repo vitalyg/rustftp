@@ -1,0 +1,12 @@
+{
+  "run_id": 16,
+  "baseline_score": 4537.14,
+  "best_score": 8411.45,
+  "best_metrics": {
+    "disk_1c_mbps": 9736.02,
+    "disk_16c_mbps": 11320.43,
+    "null_16c_mbps": 15295.81,
+    "wan_straggler_mbps": 29.69,
+    "composite_score": 8411.45
+  }
+}

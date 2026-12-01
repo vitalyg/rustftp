@@ -1,0 +1,17 @@
+[package]
+name = "rustftp"
+version = "0.2.0"
+edition = "2024"
+license = "MIT"
+readme = "README.md"
+description = "Ultra-high-performance parallel pipelined FTP transfer engine in pure Rust"
+keywords = ["ftp", "parallel", "performance", "networking", "cli"]
+categories = ["command-line-utilities", "network-programming"]
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+incremental = false
+debug = false
